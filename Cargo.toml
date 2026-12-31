@@ -1,0 +1,12 @@
+[package]
+name = "ply-orchestrate"
+version = "0.1.0"
+edition = "2021"
+description = "Ply server: orchestrates LLM requests across a pool of Ply Agents, each holding a block of layers"
+license = "MIT"
+
+[[bin]]
+name = "ply-orchestrate"
+path = "src/main.rs"
+
+[dependencies]
