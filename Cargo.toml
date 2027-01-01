@@ -2,7 +2,7 @@
 name = "ply-orchestrate"
 version = "0.1.0"
 edition = "2021"
-description = "Ply server: orchestrates LLM requests across a pool of Ply Agents, each holding a block of layers"
+description = "Ply server: registry, capacity planner and assignment messenger for a pool of Ply Agents, each holding one block of LLM layers. Never holds the model itself."
 license = "MIT"
 
 [[bin]]
@@ -10,3 +10,6 @@ name = "ply-orchestrate"
 path = "src/main.rs"
 
 [dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+libc = "0.2"

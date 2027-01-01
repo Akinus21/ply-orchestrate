@@ -1,0 +1,179 @@
+name: Build Ply Orchestrate
+
+on:
+  push:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    outputs:
+      new_tag: ${{ steps.release.outputs.new_tag }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-tags: true
+          fetch-depth: 0
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      # Tag computed BEFORE the build so the crate version can be
+      # synced to it (same pattern as Flux).
+      - name: Compute new tag
+        id: tag
+        run: |
+          git fetch --tags
+          PREV_TAG=$(git describe --tags --abbrev=0 2>/dev/null || echo "v0.0.0")
+          VERSION=$(echo "$PREV_TAG" | sed 's/^v//')
+          MAJOR=$(echo "$VERSION" | cut -d. -f1 | sed 's/^0*//')
+          MINOR=$(echo "$VERSION" | cut -d. -f2 | sed 's/^0*//')
+          PATCH=$(echo "$VERSION" | cut -d. -f3 | sed 's/^0*//')
+          [ -z "$MAJOR" ] && MAJOR=0
+          [ -z "$MINOR" ] && MINOR=0
+          [ -z "$PATCH" ] && PATCH=0
+          while git rev-parse "v${MAJOR}.${MINOR}.${PATCH}" >/dev/null 2>&1; do
+            PATCH=$((10#$PATCH + 1))
+          done
+          NEW_TAG="v${MAJOR}.${MINOR}.${PATCH}"
+          echo "new_tag=$NEW_TAG" >> $GITHUB_OUTPUT
+
+      - name: Sync crate version to the release tag
+        run: |
+          NEW_VERSION="${{ steps.tag.outputs.new_tag }}"
+          NEW_VERSION="${NEW_VERSION#v}"
+          sed -i "0,/^version = .*/s//version = \"${NEW_VERSION}\"/" Cargo.toml
+          cargo update -p ply-orchestrate
+          grep -m1 '^version = ' Cargo.toml
+
+      - name: Cache Cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-registry-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            cargo-registry-${{ runner.os }}-
+
+      - name: Test
+        run: cargo test
+
+      - name: Build (release)
+        run: cargo build --release 2>&1 | tee build.log
+
+      - name: Verify binary
+        run: |
+          BINARY="target/release/ply-orchestrate"
+          if [ ! -f "$BINARY" ]; then
+            echo "ERROR: Binary not found"
+            exit 1
+          fi
+          SIZE=$(stat -c%s "$BINARY")
+          echo "Binary size: $SIZE bytes"
+          if [ "$SIZE" -lt 100000 ]; then
+            echo "ERROR: Binary too small ($SIZE bytes)"
+            exit 1
+          fi
+          "$BINARY" --version
+
+      - name: Tag and create GitHub release
+        id: release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          git config --global user.email "ply-bot@akinus21.com"
+          git config --global user.name "Ply Bot"
+
+          NEW_TAG="${{ steps.tag.outputs.new_tag }}"
+          BINARY="target/release/ply-orchestrate"
+
+          mkdir -p dist
+          cp "$BINARY" dist/ply-orchestrate
+          ASSET="ply-orchestrate-linux-x86_64.tar.gz"
+          tar czf "$ASSET" -C dist ply-orchestrate
+          SHA256=$(sha256sum "$ASSET" | awk '{print $1}')
+          echo "x86_64 asset SHA256: $SHA256"
+
+          # aarch64 cross build (same approach as Flux: Ply is pure
+          # Rust + libc, so a target plus a linker is enough).
+          rustup target add aarch64-unknown-linux-gnu
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gcc-aarch64-linux-gnu
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
+            cargo build --release --target aarch64-unknown-linux-gnu 2>&1 | tee build-arm.log
+          ARM_BIN="target/aarch64-unknown-linux-gnu/release/ply-orchestrate"
+          file "$ARM_BIN" | grep -q "aarch64" || { echo "ERROR: ARM binary is not aarch64"; exit 1; }
+          mkdir -p dist-arm
+          cp "$ARM_BIN" dist-arm/ply-orchestrate
+          ASSET_ARM="ply-orchestrate-linux-aarch64.tar.gz"
+          tar czf "$ASSET_ARM" -C dist-arm ply-orchestrate
+          SHA256_ARM=$(sha256sum "$ASSET_ARM" | awk '{print $1}')
+          echo "aarch64 asset SHA256: $SHA256_ARM"
+
+          git add Cargo.toml Cargo.lock
+          git commit -m "Bump crate version to $NEW_TAG [skip ci]" || echo "crate version already in sync"
+          git push origin HEAD:main
+
+          git tag -a "$NEW_TAG" -m "Release $NEW_TAG"
+          git push origin "$NEW_TAG"
+
+          gh release create "$NEW_TAG" "$ASSET" "$ASSET_ARM" --title "$NEW_TAG" --notes ""
+
+          echo "sha256=$SHA256" >> $GITHUB_OUTPUT
+          echo "sha256_arm=$SHA256_ARM" >> $GITHUB_OUTPUT
+          echo "new_tag=$NEW_TAG" >> $GITHUB_OUTPUT
+
+      # The tap update uses a per-repo deploy key (TAP_DEPLOY_KEY).
+      # It may not exist on this repo yet — never fail the release
+      # for it; the formula can be updated by hand (see build report).
+      - name: Checkout homebrew-tap
+        continue-on-error: true
+        uses: actions/checkout@v4
+        with:
+          repository: Akinus21/homebrew-tap
+          ssh-key: ${{ secrets.TAP_DEPLOY_KEY }}
+          path: tap-homebrew-tap
+
+      - name: Update homebrew tap
+        continue-on-error: true
+        run: |
+          if [ ! -d tap-homebrew-tap ]; then
+            echo "::warning::homebrew-tap checkout unavailable (TAP_DEPLOY_KEY missing?) — skipping tap update; release is unaffected."
+            exit 0
+          fi
+          git config --global user.email "ply-bot@akinus21.com"
+          git config --global user.name "Ply Bot"
+
+          NEW_TAG="${{ steps.tag.outputs.new_tag }}"
+          SHA256="${{ steps.release.outputs.sha256 }}"
+          SHA256_ARM="${{ steps.release.outputs.sha256_arm }}"
+          BINARY_URL="https://github.com/Akinus21/ply-orchestrate/releases/download/${NEW_TAG}/ply-orchestrate-linux-x86_64.tar.gz"
+          BINARY_URL_ARM="https://github.com/Akinus21/ply-orchestrate/releases/download/${NEW_TAG}/ply-orchestrate-linux-aarch64.tar.gz"
+
+          export PLY_VERSION="${NEW_TAG#v}"
+
+          cd "$GITHUB_WORKSPACE/tap-homebrew-tap"
+          mkdir -p Formula
+
+          sed -e "s|{{VERSION}}|${PLY_VERSION}|g" \
+              -e "s|{{URL}}|${BINARY_URL}|g" \
+              -e "s|{{SHA256}}|${SHA256}|g" \
+              -e "s|{{URL_ARM}}|${BINARY_URL_ARM}|g" \
+              -e "s|{{SHA256_ARM}}|${SHA256_ARM}|g" \
+              "$GITHUB_WORKSPACE/.github/workflows/ply-orchestrate_formula.tpl" > Formula/ply-orchestrate.rb
+
+          git add Formula/ply-orchestrate.rb
+          git commit -m "Update ply-orchestrate to ${NEW_TAG}" || { echo "::warning::tap formula unchanged or commit failed"; exit 0; }
+          git push origin "HEAD:master" || echo "::warning::tap push failed (TAP_DEPLOY_KEY?) — update the formula by hand."
