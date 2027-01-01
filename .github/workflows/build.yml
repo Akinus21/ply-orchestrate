@@ -35,8 +35,12 @@ jobs:
         id: tag
         run: |
           git fetch --tags
-          PREV_TAG=$(git describe --tags --abbrev=0 2>/dev/null || echo "v0.0.0")
-          VERSION=$(echo "$PREV_TAG" | sed 's/^v//')
+          # Base version is the crate version in Cargo.toml (the
+          # human-set version); tags only bump the patch on collision.
+          # (The Flux pattern of deriving from the previous tag made a
+          # fresh repo's first release v0.0.0 and regressed the crate
+          # version — fixed here.)
+          VERSION=$(grep -m1 '^version = ' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
           MAJOR=$(echo "$VERSION" | cut -d. -f1 | sed 's/^0*//')
           MINOR=$(echo "$VERSION" | cut -d. -f2 | sed 's/^0*//')
           PATCH=$(echo "$VERSION" | cut -d. -f3 | sed 's/^0*//')
