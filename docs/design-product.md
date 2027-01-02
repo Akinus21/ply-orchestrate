@@ -526,17 +526,25 @@ the website, not three separate features:
 5. Only then can the user use the inference (access model
    below).
 
-"Granted" is a distinct step in his flow: registration alone
-does not mint the key or enable the download. Who or what
-grants (Gabriel manually, or automatic criteria) is still open
-(see question 4 below); that a grant step exists is settled by
-the flow as stated.
+"Granted" is automatic on registration (decided Jan 2, 2027:
+manual approval "would be a huge bottleneck if it was up to me
+to approve accounts"), so in practice steps 1-2 land together:
+the account exists, and its first API key is minted — INERT.
+Under the access model below, the key does not work until the
+account is contributing a worker; the grant creates the key,
+contribution activates it.
 
 ### Access model: contribution is the price of admission
 
 Gabriel's rule, stated plainly (Jan 2, 2027): "I only want
 people to be able to use the inference that are contributing."
-An account and an API key are NOT sufficient on their own. The
+He re-confirmed it against the automatic grant in the same
+breath: the account is granted and the API key is created
+automatically, but the key does not work until that user is
+contributing a worker — nobody uses the pool until they
+themselves are contributing a worker. A key held by a
+non-contributing account is inert. An account and an API key
+are NOT sufficient on their own. The
 key's account must have a registered, contributing worker
 before the key can call the inference endpoint. Enforcement is
 at the endpoint: every /v1 request resolves key -> account ->
@@ -587,12 +595,16 @@ the build-time proposal below govern):
    `keys` CLI as the bootstrap/admin path.
 3. Email verification and password reset: needs a mail-sending
    story the deployment does not have yet. Open.
-4. The grant step: the flow includes one (step 2 above), but
-   who or what grants is open — Gabriel approving each account
-   manually, or automatic grant on some criteria (verified
-   email, etc.). Relatedly, whether a granted account's workers
-   may serve immediately or sit in `probing` until separately
-   approved is open; the registry supports either.
+4. The grant step: DECIDED (Gabriel, Jan 2, 2027) — accounts
+   are granted AUTOMATICALLY on registration. His reasoning:
+   manual approval "would be a huge bottleneck if it was up to
+   me to approve accounts." The grant is therefore not a human
+   gate; the contributors-only access rule below is the real
+   gate, and it is enforced by machine, at the endpoint, on
+   every request. (Whether a granted account's workers may
+   serve immediately or sit briefly in `probing` for health
+   checks is an implementation detail of registration, not an
+   approval policy.)
 
 Sequencing: after the OpenAI gateway and the native-runtime
 acceptance. The account system does not change the agent's
