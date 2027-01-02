@@ -543,35 +543,47 @@ breath: the account is granted and the API key is created
 automatically, but the key does not work until that user is
 contributing a worker — nobody uses the pool until they
 themselves are contributing a worker. A key held by a
-non-contributing account is inert. An account and an API key
-are NOT sufficient on their own. The
-key's account must have a registered, contributing worker
-before the key can call the inference endpoint. Enforcement is
-at the endpoint: every /v1 request resolves key -> account ->
-live contribution check, alongside the key's own validity.
+non-contributing account is inert.
 
-How the standing check is designed (under his rule):
-- "Contributing" = the account has at least one worker with a
-  live registration lease that is available to serve. Holding a
-  stage assignment is NOT required — assignment is the
-  planner's choice, and a contributor is not punished because
-  the pool did not need their machine for the current tier.
-  A worker in good-neighbor yield still counts: it is offered
-  and momentarily paused for its owner's own use, which is the
-  governor working as designed.
-- When contribution stops (last worker deregisters or its
-  lease expires), inference access for that account's keys
-  suspends after a short grace window (default 15 minutes,
-  tunable) that rides out reboots and network blips; requests
-  already in flight complete. After the grace, /v1 calls fail
-  with a 403 OpenAI-style error (code
-  `contributor_inactive`) that says the account has no live
-  contributing worker. Access returns automatically when a
-  worker registers again — no re-grant, no new key.
-- Operator keys issued through the `keys` CLI are the standing
-  exception: they are the admin/bootstrap path, not account
-  keys, and are not subject to the contribution check. Account
-  keys, including the one minted at grant, always are.
+Data model (as Gabriel specified it): every time a user
+registers a worker, they sign that worker in using their own
+credentials. The record of that worker is logged underneath
+their username. Workers are records OWNED by the account, one
+account to many workers.
+
+Gate definition (precise, his wording governs): as long as
+there is at least one worker logged under the account's
+username that is ACTIVE, the account's keys can use the
+inference. ACTIVE is the operative state — not merely
+registered. If every worker under the account goes inactive,
+the key stops serving until one is active again. The endpoint
+check is exactly: API key -> account -> the account's worker
+records -> at least one in ACTIVE state, evaluated on every
+/v1 request alongside the key's own validity.
+
+What ACTIVE means in registry terms: the worker's registration
+lease is live (heartbeats current) and it has not deregistered.
+A worker in good-neighbor yield is still ACTIVE — signed in,
+offered, momentarily paused for its owner's own use; that is
+the governor working as designed, not inactivity. Holding a
+stage assignment is NOT required for ACTIVE: assignment is the
+planner's choice, and a contributor does not lose access
+because the pool did not need their machine for the current
+tier. When the lease lapses or the worker deregisters, the
+record goes inactive at that moment and, if it was the
+account's last active worker, the keys stop serving (403,
+OpenAI-style, code `contributor_inactive`) until a worker is
+active again — access returns automatically, no re-grant, no
+new key. Requests already in flight when the last worker goes
+inactive complete. (This replaces an earlier design note that
+added a separate 15-minute access grace after contribution
+loss; Gabriel's precise condition supersedes it — the lease
+window itself is the activity window.)
+
+Operator keys issued through the `keys` CLI are the standing
+exception: they are the admin/bootstrap path, not account keys,
+and are not subject to the contribution check. Account keys,
+including the one minted at grant, always are.
 
 Open design questions — recorded, NOT silently decided (Gabriel
 was mid-thought when he stated the requirement; his answers or
