@@ -394,18 +394,26 @@ Placement:
   cadence. Orchestrate itself still holds no weights and does no
   inference — it proxies bytes.
 
-Named tension, on the record: in the RPC era the DRIVER host holds
-the tier's GGUF file (llama-server reads the model to slice
-tensors to the RPC workers; the workers do the compute and hold
-their layer sections). That is a storage deviation from the
-strictest reading of the Jan 1 no-weights-on-the-server rule, and
-it retires with the native Candle runtime, where the gateway hands
-the request to the first-stage worker and no single machine holds
-the whole model in any form. The deviation is accepted for the
-RPC-era endpoint, explicitly, not silently.
+OPEN DECISION, awaiting Gabriel's word (not accepted): in the
+RPC era the DRIVER host would hold the tier's GGUF file
+(llama-server reads the model to slice tensors to the RPC
+workers; the workers do the compute and hold their layer
+sections). That is a storage deviation from Gabriel's binding
+Jan 1 invariant — no machine holds the whole model — and it is
+recorded here as an open decision, not an acceptance. It was put
+to Gabriel in the main chat on Jan 2, 2027. If he accepts it as a
+temporary era-bound exception, the RPC-era driver proceeds as
+designed above and the deviation retires with the native Candle
+runtime (where the gateway hands the request to the first-stage
+worker and no machine holds the whole model in any form). If he
+declines it, the RPC-era driver design needs another shape and
+the endpoint waits for, or is redesigned around, that answer.
+The gateway code itself (models-from-plan, key check, streaming
+proxy) is unaffected by the decision; only the driver's shape
+depends on it.
 
 Acceptance extension: an off-the-shelf OpenAI client pointed at
-the endpoint (base_url + token as api_key) receives a completion
+the endpoint (base_url + an issued API key) receives a completion
 served by the split, and /v1/models names the tier the pool is
 serving at that moment.
 
