@@ -247,58 +247,63 @@ concept; replicas are a policy option, not the default.
 
 ## Good-neighbor governor (binding principle, Gabriel, Jan 2, 2027)
 
-Ply is crowdsourced onto other people's machines — hundreds or
+Ply is crowdsourced onto other people's machines \u2014 hundreds or
 thousands of volunteers. The agent is a guest on their hardware and
-must never dominate it. This is a product principle, not a tuning
-knob:
+must never dominate it: no inference may max out a volunteer's card
+while the owner is doing graphic-design schoolwork or playing a
+game. This is a product principle, not a tuning knob.
 
-- The capacity offer is HEADROOM ONLY: what the GPU has free (VRAM and
-  compute) after what the owner is already using, minus a standing
-  reserve for the owner (max(2 GB, 25% of total VRAM)). Never the
-  card's total. A card in active owner use (utilisation >= 50% at
-  probe time) is offered as zero: Ply does not pile onto a busy GPU.
-- At runtime the agent YIELDS: if the owner's own load rises — a game
-  launches, design work starts, another compute process appears, the
-  card runs hot — the agent pauses its stage rather than competing,
-  and resumes only when headroom has clearly returned (hysteresis, no
-  flapping). The registry therefore sees offer = available, not
-  theoretical, and a worker's state can be `yielding`.
-- This subsumes the Bloom thermal constraint (Jan 2, 2027): sustained
-  maximum load is out on principle everywhere, not just on one old
-  gaming PC. Temperature is a yield trigger on every machine.
+### Fixed percentage cap (the capacity model, Gabriel, Jan 2, 2027)
 
-Implementation lands in ply-agent 0.3.0 (offer math + utilisation /
-temperature / external-process sampling in the heartbeat probe, and a
-SIGSTOP/SIGCONT pause-resume governor around the supervised
-ggml-rpc-server). CPU-only machines are unaffected.
+The agent may use no more than a fixed percentage of the machine
+(`PLY_CAP_PCT`, default 10 \u2014 Gabriel's example figure, configurable,
+not a locked constant). That capped share of total VRAM (or of total
+RAM on CPU-only machines) is the machine's offer, and it determines
+how many layers the machine can hold. The offer is computed once at
+registration (bounded by what is actually free at join time) and is
+then STABLE: pool capacity changes when machines join or leave, not
+minute to minute, and tier planning works off a mostly static pool
+with the Jan 1 hysteresis (stability window, minimum dwell, re-split
+before contract) unchanged.
 
-## Continuous headroom reporting, damped planning (Gabriel, Jan 2, 2027)
+Why not dynamic headroom: an earlier draft of this section (same
+day) derived the offer from moment-to-moment free VRAM. Gabriel
+rejected it \u2014 at hundreds or thousands of volunteers, continuous
+re-measurement means continuous capacity churn and constant slice
+downloading and shifting, which he doubts is doable at that scale.
+Stability is the feature: a volunteer machine contributes a small,
+fixed, predictable slice.
 
-The governor and the capacity system are one mechanism, not two:
+Mechanism note, stated honestly: the cap governs the memory share /
+layer count Ply claims, which is what the agent actually controls;
+a stage holding cap% of the layers does roughly cap% of the model's
+work. No consumer GPU API enforces an instantaneous SM-utilisation
+percentage, so momentary contention is not the cap's job \u2014 it is
+the yield governor's.
 
-- Headroom is the capacity signal. Because an agent's offer is only
-  what its machine has free right now, and that changes as the owner
-  uses the machine, registration is not a one-time figure. Every
-  agent reports its current available capacity on every heartbeat
-  (GPU free VRAM / utilisation / temperature, available RAM, the
-  recomputed offer, busy/yielding state), and the server's capacity
-  snapshot is the live aggregate of those reports. The pool's total
-  capacity is a fluctuating number by design.
-- Planning stays deliberate. The continuous stream feeds the Jan 1
-  damped planner unchanged: upgrades need a sustained stability
-  window (30 min default), tier changes respect a minimum dwell
-  (1 h), a shrinking worker first triggers a re-split of the SAME
-  model across the survivors after a grace period (10 min), and a
-  tier contraction happens only when the current model cannot be
-  placed at all. Reported constantly, acted on slowly.
-- Reporting must itself be a good neighbor: the expensive parts of
-  the probe (CPU benchmark, hardware identity) are measured once and
-  cached; only the cheap dynamic headroom fields refresh per
-  heartbeat.
+### Yield governor (runtime safety valve)
 
-Status: v0.1 already implements the loop (heartbeat carries a fresh
-probe; the server replaces the stored probe and re-plans on every
-heartbeat, and /capacity exposes the live snapshot). ply-agent
-0.3.0 adds the governor sampling (utilisation, temperature, external
-processes), the headroom offer math, and the static/dynamic probe
-split.
+If the owner's own load rises \u2014 a game launches, design work
+starts, another compute process appears on the card, utilisation
+sustains high, the card runs hot \u2014 the agent pauses its stage
+(SIGSTOP, not kill; the assignment and process survive) rather than
+competing, reports `yielding`, and resumes (SIGCONT) only after
+headroom has clearly returned (hysteresis, no flapping). With a
+small fixed share, yields should be rare. Temperature is a yield
+trigger on every machine, which subsumes the Bloom thermal
+constraint (Jan 2, 2027): sustained maximum load is out on
+principle everywhere, not just on one old gaming PC.
+
+### Reporting
+
+Heartbeats reduce to liveness plus the stable offer plus runtime
+state (running / yielding / unassigned). The expensive probe parts
+(CPU benchmark, hardware identity) are measured once; per-heartbeat
+GPU sampling (utilisation, temperature, external compute processes)
+feeds only the yield governor, never the offer. The server is
+unchanged: it already stores each heartbeat's probe and re-plans on
+every heartbeat \u2014 with stable offers, that loop simply sees a
+mostly static pool.
+
+Implementation lands in ply-agent 0.3.0 (fixed-cap offer, yield
+sampling + SIGSTOP/SIGCONT governor, static/dynamic probe split).
