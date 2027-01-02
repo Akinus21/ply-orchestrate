@@ -621,3 +621,59 @@ the build-time proposal below govern):
 Sequencing: after the OpenAI gateway and the native-runtime
 acceptance. The account system does not change the agent's
 serving work; it changes who a registration belongs to.
+
+## Android worker app (first-class requirement, Gabriel, Jan 2, 2027)
+
+An Android app that lets a user run their phone as a
+contributing Ply worker. In the model's terms it is a ply-agent
+form factor, not a separate product:
+
+- It signs in with the user's account credentials, registers
+  the phone as a worker under their username, holds only its
+  assigned slice, and runs its stage with the same stage
+  protocol as any other worker. The pool does not distinguish
+  it, and a phone counts toward the account's ACTIVE-worker
+  gate exactly as a desktop worker does.
+- The one-slice rule and the no-whole-file invariant apply
+  unchanged. A phone will naturally hold small slices of small
+  tiers; the planner's capability-proportional assignment
+  already speaks in offers, and the phone's offer is simply
+  small.
+
+Good-neighbor rules matter MOST on a phone (Gabriel's
+principle, applied): a phone worker that drains or cooks the
+phone violates the same rule as one that maxes out a
+volunteer's GPU. Phone-edition governor, defaults proposed
+under his set principles:
+
+- The fixed percentage cap (PLY_CAP_PCT) applies to the
+  phone's resources as it does to a desktop GPU share.
+- Battery: contribute while charging, or while battery is
+  above a floor (proposed: pause below 30%, and respect
+  battery-saver mode absolutely). Ply never makes a phone die
+  early.
+- Thermals: pause on SoC thermal pressure (OS thermal status /
+  throttling signals), resume when clear — the yield
+  governor's temperature rule in phone form.
+- The owner's own use wins: interactive foreground use,
+  calls, camera, and gaming yield the stage, as desktop use
+  does. Metered connections and the user's data settings are
+  respected for slice downloads and traffic.
+
+Platform realities, recorded honestly: Android background
+limits mean the worker runs as a foreground service with a
+persistent notification while contributing; Doze and OEM
+task-killers are a standing fight, so a phone worker's lease
+will flap more than a desktop's — the registry's lease model
+already treats that as normal churn, and the ACTIVE gate reads
+it the same way. Implementation reuses the Rust agent core
+(the stage runtime is shared); the Android piece is the shell
+around it — sign-in, status, cap control, pause — built with
+the NDK toolchain.
+
+Sequencing (proposed): the Android app depends on two things
+that do not exist yet — the native stage runtime (shared with
+the desktop agent) and the account system to sign in against.
+Order: native runtime proof and desktop acceptance, then
+accounts/website, then the Android form factor on the same
+core.
