@@ -5,6 +5,7 @@
 // See docs/design-build-v01.md.
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -146,6 +147,14 @@ pub struct Config {
     pub dwell_secs: u64,
     pub grace_secs: u64,
     pub token: Option<String>,
+    /// Serving pipeline endpoint (PLY_DRIVER_URL, e.g.
+    /// http://127.0.0.1:8080): where the OpenAI gateway hands
+    /// authenticated completion requests to the serving pipeline
+    /// (the native per-stage runtime; see docs/design-product.md,
+    /// "Revised serving design"). Orchestrate itself holds no
+    /// weights and no model file — it authenticates, routes, and
+    /// proxies bytes. None = gateway cannot serve completions.
+    pub driver_url: Option<String>,
 }
 
 pub struct State {
@@ -158,6 +167,7 @@ pub struct State {
     pub tiers: Vec<Tier>,
     pub cfg: Config,
     pub dir: PathBuf,
+    pub keys: KeyStore,
 }
 
 // ---------- capacity + planner ----------
@@ -650,6 +660,424 @@ fn assignment_for(state: &State, worker_id: &str) -> Option<Assignment> {
     })
 }
 
+// ---------- OpenAI gateway: API keys ----------
+//
+// The API plane (/v1/*) and the control plane (registry) use SEPARATE
+// credentials (Gabriel, Jan 2, 2027): /v1/* is authenticated by
+// per-consumer API keys, OpenAI-style (`Authorization: Bearer <key>`),
+// issued/revoked with the `keys` CLI subcommands. The PLY_TOKEN
+// registry token does NOT authenticate /v1 routes, and API keys do
+// not authenticate registry routes.
+//
+// keys.json lives in the state dir and stores SHA-256 hashes only —
+// a plaintext key exists exactly once, in the output of
+// `keys create`. The running server re-reads the file when its
+// (mtime, len) changes, so key admin works against a live server
+// with no IPC. Usage counts are kept in memory and flushed to disk
+// at most every ~10 s (and on the background tick): a crash may
+// lose a few counts, by design (see README).
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct ApiKey {
+    pub id: String,
+    pub name: String,
+    pub key_hash: String,
+    pub created_at: u64,
+    pub revoked: bool,
+    pub request_count: u64,
+    pub last_used_at: u64, // 0 = never used
+}
+
+#[derive(Serialize, Deserialize, Default)]
+struct KeysFile {
+    keys: Vec<ApiKey>,
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    Sha256::digest(data)
+        .iter()
+        .map(|b| format!("{:02x}", b))
+        .collect()
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{:02x}", b)).collect()
+}
+
+fn random_bytes(n: usize) -> Vec<u8> {
+    let mut buf = vec![0u8; n];
+    let mut f = std::fs::File::open("/dev/urandom").expect("open /dev/urandom");
+    f.read_exact(&mut buf).expect("read /dev/urandom");
+    buf
+}
+
+/// A fresh API key: `ply-` + 48 hex chars from 24 CSPRNG bytes.
+fn generate_api_key() -> String {
+    format!("ply-{}", hex_encode(&random_bytes(24)))
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for i in 0..a.len() {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
+}
+
+pub struct KeyStore {
+    path: PathBuf,
+    keys: Vec<ApiKey>,
+    /// (mtime, len) of keys.json as last loaded or saved by us.
+    stamp: Option<(std::time::SystemTime, u64)>,
+    dirty: bool,
+    last_flush: u64,
+}
+
+impl KeyStore {
+    fn load(dir: &std::path::Path) -> KeyStore {
+        let path = dir.join("keys.json");
+        let keys = Self::read_keys(&path);
+        let stamp = Self::file_stamp(&path);
+        KeyStore {
+            path,
+            keys,
+            stamp,
+            dirty: false,
+            last_flush: now(),
+        }
+    }
+
+    fn file_stamp(path: &PathBuf) -> Option<(std::time::SystemTime, u64)> {
+        std::fs::metadata(path)
+            .ok()
+            .and_then(|m| m.modified().ok().map(|mt| (mt, m.len())))
+    }
+
+    fn read_keys(path: &PathBuf) -> Vec<ApiKey> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => serde_json::from_str::<KeysFile>(&text)
+                .map(|f| f.keys)
+                .unwrap_or_default(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// Pick up external changes (the `keys` CLI run against a live
+    /// server). Disk wins over unflushed in-memory counts.
+    fn reload_if_changed(&mut self) {
+        let cur = Self::file_stamp(&self.path);
+        if cur != self.stamp {
+            self.keys = Self::read_keys(&self.path);
+            self.stamp = cur;
+            self.dirty = false;
+        }
+    }
+
+    fn save(&mut self) {
+        let file = KeysFile {
+            keys: self.keys.clone(),
+        };
+        if let Ok(text) = serde_json::to_string_pretty(&file) {
+            // Write-then-rename so a concurrent reader never sees a
+            // torn file.
+            let tmp = self.path.with_extension("json.tmp");
+            if std::fs::write(&tmp, text).is_ok() {
+                let _ = std::fs::rename(&tmp, &self.path);
+            }
+        }
+        self.stamp = Self::file_stamp(&self.path);
+        self.dirty = false;
+        self.last_flush = now();
+    }
+
+    /// Flush pending usage counts, at most once per ~10 s.
+    fn maybe_flush(&mut self, t: u64) {
+        if self.dirty && t.saturating_sub(self.last_flush) >= 10 {
+            self.save();
+        }
+    }
+
+    /// Check a presented plaintext key. On success, attribute the
+    /// request (count + last-used) and return true. Missing, unknown
+    /// and revoked keys are indistinguishable to the caller.
+    fn authenticate(&mut self, presented: &str, t: u64) -> bool {
+        self.reload_if_changed();
+        let hash = sha256_hex(presented.as_bytes());
+        let idx = self
+            .keys
+            .iter()
+            .position(|k| !k.revoked && ct_eq(k.key_hash.as_bytes(), hash.as_bytes()));
+        match idx {
+            Some(i) => {
+                self.keys[i].request_count += 1;
+                self.keys[i].last_used_at = t;
+                self.dirty = true;
+                self.maybe_flush(t);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Create a key, persist immediately, return (record, plaintext).
+    /// The plaintext is shown once by the CLI and never stored.
+    fn create(&mut self, name: &str, t: u64) -> (ApiKey, String) {
+        self.reload_if_changed();
+        let plain = generate_api_key();
+        let rec = ApiKey {
+            id: hex_encode(&random_bytes(4)),
+            name: name.to_string(),
+            key_hash: sha256_hex(plain.as_bytes()),
+            created_at: t,
+            revoked: false,
+            request_count: 0,
+            last_used_at: 0,
+        };
+        self.keys.push(rec.clone());
+        self.save();
+        (rec, plain)
+    }
+
+    fn revoke(&mut self, id: &str) -> bool {
+        self.reload_if_changed();
+        match self.keys.iter_mut().find(|k| k.id == id) {
+            Some(k) => {
+                k.revoked = true;
+                self.save();
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+/// `ply-orchestrate keys ...` — admin against the state dir. Works
+/// whether or not the server is running (a running server reloads
+/// keys.json on change).
+fn keys_cli(args: &[String]) -> i32 {
+    let dir = state_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    match args.first().map(|s| s.as_str()) {
+        Some("create") => {
+            let name = match args.get(1) {
+                Some(n) => n.clone(),
+                None => {
+                    eprintln!("usage: ply-orchestrate keys create <name>");
+                    return 2;
+                }
+            };
+            let mut store = KeyStore::load(&dir);
+            let (rec, plain) = store.create(&name, now());
+            println!("API key created for '{}' (id {}):", name, rec.id);
+            println!();
+            println!("  {}", plain);
+            println!();
+            println!("Store it now — it will not be shown again.");
+            println!("Revoke with: ply-orchestrate keys revoke {}", rec.id);
+            0
+        }
+        Some("list") => {
+            let store = KeyStore::load(&dir);
+            if store.keys.is_empty() {
+                println!("no API keys");
+                return 0;
+            }
+            println!(
+                "{:<10} {:<24} {:<12} {:<8} {:<9} {}",
+                "ID", "NAME", "CREATED", "REVOKED", "REQUESTS", "LAST_USED"
+            );
+            for k in &store.keys {
+                println!(
+                    "{:<10} {:<24} {:<12} {:<8} {:<9} {}",
+                    k.id,
+                    k.name,
+                    k.created_at,
+                    k.revoked,
+                    k.request_count,
+                    if k.last_used_at == 0 {
+                        "-".to_string()
+                    } else {
+                        k.last_used_at.to_string()
+                    }
+                );
+            }
+            0
+        }
+        Some("revoke") => {
+            let id = match args.get(1) {
+                Some(i) => i.clone(),
+                None => {
+                    eprintln!("usage: ply-orchestrate keys revoke <id>");
+                    return 2;
+                }
+            };
+            let mut store = KeyStore::load(&dir);
+            if store.revoke(&id) {
+                println!("revoked key {}", id);
+                0
+            } else {
+                eprintln!("no such key id: {}", id);
+                1
+            }
+        }
+        _ => {
+            eprintln!("usage: ply-orchestrate keys <create <name> | list | revoke <id>>");
+            2
+        }
+    }
+}
+
+// ---------- OpenAI gateway: proxy ----------
+
+const INVALID_KEY_BODY: &str = "{\"error\":{\"message\":\"invalid api key\",\"type\":\"invalid_request_error\",\"code\":\"invalid_api_key\"}}";
+
+fn openai_error_json(message: &str) -> String {
+    serde_json::json!({
+        "error": {"message": message, "type": "server_error", "code": null}
+    })
+    .to_string()
+}
+
+/// Extract the Bearer credential. Request headers are lowercased
+/// wholesale by read_request, so this is case-insensitive in effect;
+/// API keys are lowercase hex by construction.
+fn bearer_token(req: &Request) -> Option<String> {
+    req.headers
+        .lines()
+        .find_map(|l| l.strip_prefix("authorization:"))
+        .and_then(|v| v.trim().strip_prefix("bearer "))
+        .map(|v| v.trim().to_string())
+}
+
+/// Authenticate a /v1 request against the API key store ONLY. The
+/// PLY_TOKEN registry token is not consulted here, by design.
+fn v1_auth(st: &mut State, req: &Request, t: u64) -> bool {
+    match bearer_token(req) {
+        Some(key) => st.keys.authenticate(&key, t),
+        None => false,
+    }
+}
+
+fn models_json(plan: &Plan) -> serde_json::Value {
+    let data: Vec<serde_json::Value> = match &plan.tier_id {
+        Some(tier_id) => vec![serde_json::json!({
+            "id": tier_id,
+            "object": "model",
+            "created": plan.created_at,
+            "owned_by": "ply"
+        })],
+        None => Vec::new(),
+    };
+    serde_json::json!({"object": "list", "data": data})
+}
+
+fn parse_driver_url(url: &str) -> Option<(String, u16)> {
+    let rest = url.strip_prefix("http://")?;
+    let authority = rest.split('/').next()?;
+    match authority.rsplit_once(':') {
+        Some((host, port)) => Some((host.to_string(), port.parse().ok()?)),
+        None => Some((authority.to_string(), 80)),
+    }
+}
+
+enum ProxyOutcome {
+    /// Response relayed (or the client went away mid-relay).
+    Done,
+    /// Driver could not be reached before anything was sent to the
+    /// client; the caller should answer 503.
+    Unreachable(String),
+}
+
+/// Streaming reverse proxy to the serving pipeline endpoint. Its
+/// status line and headers are relayed (Connection rewritten to
+/// close), then the body is copied through in chunks as it arrives
+/// — SSE chunk framing passes through untouched for the client to
+/// decode. The client's credentials are NOT forwarded past the
+/// gateway: the endpoint sits inside the deployment's trust
+/// boundary and the gateway is the access-control point.
+fn proxy_to_driver(
+    client: &mut TcpStream,
+    driver_url: &str,
+    path: &str,
+    content_type: &str,
+    body: &str,
+) -> ProxyOutcome {
+    let (host, port) = match parse_driver_url(driver_url) {
+        Some(v) => v,
+        None => {
+            return ProxyOutcome::Unreachable(format!("bad PLY_DRIVER_URL {:?}", driver_url));
+        }
+    };
+    let mut drv = match TcpStream::connect((host.as_str(), port)) {
+        Ok(s) => s,
+        Err(e) => return ProxyOutcome::Unreachable(e.to_string()),
+    };
+    let _ = drv.set_nodelay(true);
+    let fwd = format!(
+        "POST {} HTTP/1.1\r\nHost: {}:{}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        path, host, port, content_type, body.len(), body
+    );
+    if drv.write_all(fwd.as_bytes()).is_err() {
+        return ProxyOutcome::Unreachable("failed to send request to driver".to_string());
+    }
+    // Read the driver's response head (status line + headers),
+    // keeping any body bytes that arrived with it.
+    let mut head: Vec<u8> = Vec::new();
+    let mut byte = [0u8; 1];
+    let header_end = loop {
+        match drv.read(&mut byte) {
+            Ok(0) => return ProxyOutcome::Done, // driver closed with no response
+            Ok(_) => {
+                head.push(byte[0]);
+                if head.len() > 65536 {
+                    return ProxyOutcome::Done;
+                }
+                if let Some(pos) = find_subslice(&head, b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            }
+            Err(_) => return ProxyOutcome::Done,
+        }
+    };
+    let head_text = String::from_utf8_lossy(&head[..header_end]).to_string();
+    let mut out = String::new();
+    for (i, line) in head_text.lines().enumerate() {
+        if line.is_empty() {
+            continue; // the terminating blank line is re-added below
+        }
+        if i > 0 && line.to_lowercase().starts_with("connection:") {
+            continue; // rewritten below
+        }
+        out.push_str(line);
+        out.push_str("\r\n");
+    }
+    out.push_str("Connection: close\r\n\r\n");
+    if client.write_all(out.as_bytes()).is_err() {
+        return ProxyOutcome::Done;
+    }
+    if client.write_all(&head[header_end..]).is_err() {
+        return ProxyOutcome::Done;
+    }
+    // Relay the body incrementally until the driver closes.
+    let mut buf = [0u8; 8192];
+    loop {
+        match drv.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if client.write_all(&buf[..n]).is_err() {
+                    break; // client disconnected mid-stream: stop
+                }
+                let _ = client.flush();
+            }
+            Err(_) => break,
+        }
+    }
+    ProxyOutcome::Done
+}
+
 // ---------- HTTP ----------
 
 struct Request {
@@ -714,8 +1142,10 @@ fn respond(stream: &mut TcpStream, status: u16, body: &str) {
     let reason = match status {
         200 => "OK",
         400 => "Bad Request",
+        401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
+        503 => "Service Unavailable",
         _ => "Internal Server Error",
     };
     let out = format!(
@@ -937,22 +1367,61 @@ fn handle(state: &Arc<Mutex<State>>, mut stream: TcpStream) {
             );
         }
         ("GET", "/v1/models") => {
-            replan(&mut st, t);
-            let mut data = vec![serde_json::json!({
-                "id": "ply-auto", "object": "model",
-                "ply": {"tier": st.plan.tier_id, "predicted_tok_s": st.plan.predicted_tok_s}
-            })];
-            if let (Some(tier_id), Some(model)) = (&st.plan.tier_id, &st.plan.model) {
-                data.push(serde_json::json!({
-                    "id": model, "object": "model",
-                    "ply": {"tier": tier_id, "predicted_tok_s": st.plan.predicted_tok_s}
-                }));
+            // API plane: API keys only (see the keys section). The
+            // registry token does not work here.
+            if !v1_auth(&mut st, &req, t) {
+                respond(&mut stream, 401, INVALID_KEY_BODY);
+                return;
             }
-            respond(
-                &mut stream,
-                200,
-                &serde_json::json!({"object": "list", "data": data}).to_string(),
-            );
+            replan(&mut st, t);
+            respond(&mut stream, 200, &models_json(&st.plan).to_string());
+        }
+        ("POST", "/v1/chat/completions") | ("POST", "/v1/completions") => {
+            if !v1_auth(&mut st, &req, t) {
+                respond(&mut stream, 401, INVALID_KEY_BODY);
+                return;
+            }
+            if st.plan.tier_id.is_none() {
+                respond(
+                    &mut stream,
+                    503,
+                    &openai_error_json("no tier is currently serving"),
+                );
+                return;
+            }
+            let driver_url = match &st.cfg.driver_url {
+                Some(u) => u.clone(),
+                None => {
+                    respond(
+                        &mut stream,
+                        503,
+                        &openai_error_json(
+                            "no serving pipeline endpoint configured (PLY_DRIVER_URL is not set)",
+                        ),
+                    );
+                    return;
+                }
+            };
+            let content_type = req
+                .headers
+                .lines()
+                .find_map(|l| l.strip_prefix("content-type:"))
+                .map(|v| v.trim().to_string())
+                .unwrap_or_else(|| "application/json".to_string());
+            let path = req.path.clone();
+            let body = req.body.clone();
+            // Release the state lock before streaming: a completion
+            // can run for minutes and must not block heartbeats.
+            drop(st);
+            if let ProxyOutcome::Unreachable(why) =
+                proxy_to_driver(&mut stream, &driver_url, &path, &content_type, &body)
+            {
+                respond(
+                    &mut stream,
+                    503,
+                    &openai_error_json(&format!("serving pipeline endpoint unreachable: {}", why)),
+                );
+            }
         }
         _ => respond(&mut stream, 404, "{\"error\":\"not found\"}"),
     }
@@ -965,18 +1434,25 @@ fn env_u64(key: &str, default: u64) -> u64 {
         .unwrap_or(default)
 }
 
+fn state_dir() -> PathBuf {
+    match std::env::var("PLY_STATE_DIR") {
+        Ok(d) => PathBuf::from(d),
+        Err(_) => PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into()))
+            .join(".local/share/ply-orchestrate"),
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(|s| s.as_str()) == Some("--version") {
         println!("ply-orchestrate {}", env!("CARGO_PKG_VERSION"));
         return;
     }
+    if args.get(1).map(|s| s.as_str()) == Some("keys") {
+        std::process::exit(keys_cli(&args[2..]));
+    }
     let port = env_u64("PLY_PORT", 7950) as u16;
-    let dir = match std::env::var("PLY_STATE_DIR") {
-        Ok(d) => PathBuf::from(d),
-        Err(_) => PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into()))
-            .join(".local/share/ply-orchestrate"),
-    };
+    let dir = state_dir();
     let _ = std::fs::create_dir_all(&dir);
     let cfg = Config {
         settle_secs: env_u64("PLY_INITIAL_SETTLE_SECS", 45),
@@ -985,6 +1461,9 @@ fn main() {
         dwell_secs: env_u64("PLY_MIN_TIER_DWELL_SECS", 3600),
         grace_secs: env_u64("PLY_REPLAN_GRACE_SECS", 600),
         token: std::env::var("PLY_TOKEN").ok().filter(|s| !s.is_empty()),
+        driver_url: std::env::var("PLY_DRIVER_URL")
+            .ok()
+            .filter(|s| !s.is_empty()),
     };
     // Restore the plan (dwell continuity across restarts). Workers are
     // NOT restored: leases make a restored registry meaningless — live
@@ -1008,6 +1487,7 @@ fn main() {
         pending: None,
         tiers: load_tiers(),
         cfg,
+        keys: KeyStore::load(&dir),
         dir,
     }));
 
@@ -1019,6 +1499,7 @@ fn main() {
             std::thread::sleep(std::time::Duration::from_secs(5));
             let mut st = state.lock().unwrap();
             replan(&mut st, now());
+            st.keys.maybe_flush(now());
         });
     }
 
@@ -1026,18 +1507,19 @@ fn main() {
     // NB: read cfg into locals first — four lock() calls inside one
     // println! would self-deadlock (format-arg guards live to the end
     // of the statement; std Mutex is not reentrant).
-    let (stable, dwell, grace, lease) = {
+    let (stable, dwell, grace, lease, driver) = {
         let st = state.lock().unwrap();
         (
             st.cfg.stable_secs,
             st.cfg.dwell_secs,
             st.cfg.grace_secs,
             st.cfg.lease_secs,
+            st.cfg.driver_url.is_some(),
         )
     };
     println!(
-        "[ply-orchestrate] listening on 0.0.0.0:{} (stable {}s, dwell {}s, grace {}s, lease {}s)",
-        port, stable, dwell, grace, lease
+        "[ply-orchestrate] listening on 0.0.0.0:{} (stable {}s, dwell {}s, grace {}s, lease {}s, serving pipeline endpoint configured: {})",
+        port, stable, dwell, grace, lease, driver
     );
     for stream in listener.incoming() {
         match stream {
@@ -1192,7 +1674,9 @@ mod tests {
                 dwell_secs: 3600,
                 grace_secs: 600,
                 token: None,
+                driver_url: None,
             },
+            keys: KeyStore::load(&dir),
             dir,
         };
         // Worker A registers at 100, worker B at 130. At t=140 the
@@ -1231,7 +1715,9 @@ mod tests {
                 dwell_secs: 3600,
                 grace_secs: 600,
                 token: None,
+                driver_url: None,
             },
+            keys: KeyStore::load(&dir),
             dir,
         };
         st.workers
@@ -1241,5 +1727,440 @@ mod tests {
         prune(&mut st, 1000);
         assert!(!st.workers.contains_key("old"));
         assert!(st.workers.contains_key("fresh"));
+    }
+
+    // ---------- gateway (API keys + /v1) ----------
+
+    fn tmp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("ply-orch-gw-{}-{}", tag, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        dir
+    }
+
+    fn test_cfg() -> Config {
+        Config {
+            settle_secs: 0,
+            lease_secs: 4500,
+            stable_secs: 1800,
+            dwell_secs: 3600,
+            grace_secs: 600,
+            token: None,
+            driver_url: None,
+        }
+    }
+
+    fn test_state(dir: PathBuf, cfg: Config) -> Arc<Mutex<State>> {
+        let keys = KeyStore::load(&dir);
+        Arc::new(Mutex::new(State {
+            workers: HashMap::new(),
+            plan: Plan::null("test"),
+            plan_changed_at: 0,
+            upgrade_candidate: None,
+            loss_since: None,
+            pending: None,
+            tiers: vec![tier("qwen-0.5b", 0.47, 24, 896, 0.3, 5.0)],
+            cfg,
+            keys,
+            dir,
+        }))
+    }
+
+    fn set_plan(state: &Arc<Mutex<State>>, tier_id: &str, created: u64) {
+        let mut st = state.lock().unwrap();
+        st.plan = Plan {
+            tier_id: Some(tier_id.to_string()),
+            model: Some("m".into()),
+            source_url: Some("u".into()),
+            predicted_tok_s: 1.5,
+            stages: vec![],
+            created_at: created,
+            reason: String::new(),
+        };
+    }
+
+    /// Serve the real handle() on a loopback port; returns the addr.
+    fn serve(state: Arc<Mutex<State>>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            for s in listener.incoming() {
+                match s {
+                    Ok(s) => {
+                        let st = Arc::clone(&state);
+                        std::thread::spawn(move || handle(&st, s));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        addr
+    }
+
+    fn http(addr: &str, raw: &str) -> String {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.write_all(raw.as_bytes()).unwrap();
+        let mut out = String::new();
+        let _ = s.read_to_string(&mut out);
+        out
+    }
+
+    fn http_status(resp: &str) -> u16 {
+        resp.split_whitespace()
+            .nth(1)
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0)
+    }
+
+    fn http_body(resp: &str) -> serde_json::Value {
+        let body = resp.split("\r\n\r\n").nth(1).unwrap_or("");
+        serde_json::from_str(body).unwrap_or(serde_json::Value::Null)
+    }
+
+    fn get_models(addr: &str, key: Option<&str>) -> String {
+        let auth = match key {
+            Some(k) => format!("Authorization: Bearer {}\r\n", k),
+            None => String::new(),
+        };
+        http(
+            addr,
+            &format!("GET /v1/models HTTP/1.1\r\nHost: test\r\n{}\r\n", auth),
+        )
+    }
+
+    fn post_completion(addr: &str, path: &str, key: &str, payload: &str) -> String {
+        http(
+            addr,
+            &format!(
+                "POST {} HTTP/1.1\r\nHost: test\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                path,
+                key,
+                payload.len(),
+                payload
+            ),
+        )
+    }
+
+    #[test]
+    fn v1_models_reflects_plan() {
+        let dir = tmp_dir("models");
+        let (_rec, key) = KeyStore::load(&dir).create("tester", 100);
+        let state = test_state(dir, test_cfg());
+        let addr = serve(state.clone());
+        // No plan: still 200, with an empty list.
+        let resp = get_models(&addr, Some(&key));
+        assert_eq!(http_status(&resp), 200);
+        let body = http_body(&resp);
+        assert_eq!(body["object"], "list");
+        assert_eq!(body["data"].as_array().unwrap().len(), 0);
+        // Plan serving a tier: the list names exactly that tier.
+        set_plan(&state, "qwen-0.5b", 4242);
+        let resp = get_models(&addr, Some(&key));
+        assert_eq!(http_status(&resp), 200);
+        let body = http_body(&resp);
+        let data = body["data"].as_array().unwrap();
+        assert_eq!(data.len(), 1);
+        assert_eq!(data[0]["id"], "qwen-0.5b");
+        assert_eq!(data[0]["object"], "model");
+        assert_eq!(data[0]["created"], 4242);
+        assert_eq!(data[0]["owned_by"], "ply");
+    }
+
+    #[test]
+    fn v1_auth_is_api_keys_only() {
+        let dir = tmp_dir("auth");
+        let (_rec, key) = KeyStore::load(&dir).create("tester", 100);
+        let mut cfg = test_cfg();
+        cfg.token = Some("registry-secret".to_string());
+        let state = test_state(dir, cfg);
+        let addr = serve(state);
+        // A valid API key authenticates.
+        assert_eq!(http_status(&get_models(&addr, Some(&key))), 200);
+        // Unknown key: 401 with the OpenAI invalid-key body.
+        let resp = get_models(
+            &addr,
+            Some("ply-000000000000000000000000000000000000000000000000"),
+        );
+        assert_eq!(http_status(&resp), 401);
+        assert_eq!(http_body(&resp)["error"]["code"], "invalid_api_key");
+        assert_eq!(
+            http_body(&resp)["error"]["type"],
+            "invalid_request_error"
+        );
+        // The PLY_TOKEN registry token does NOT work on /v1.
+        assert_eq!(http_status(&get_models(&addr, Some("registry-secret"))), 401);
+        // No credential at all: same 401.
+        assert_eq!(http_status(&get_models(&addr, None)), 401);
+        // The API key presented in the registry header does not
+        // authenticate /v1 either.
+        let resp = http(
+            &addr,
+            &format!(
+                "GET /v1/models HTTP/1.1\r\nHost: test\r\nx-ply-token: {}\r\n\r\n",
+                key
+            ),
+        );
+        assert_eq!(http_status(&resp), 401);
+        // Registry plane is unchanged: x-ply-token works there,
+        // Bearer does not, and an API key does not register a worker.
+        let body = "{\"worker_id\":\"w1\",\"probe\":{\"offer_gb\":2.0,\"benchmark_gflops\":20.0}}";
+        let register = |extra: &str| {
+            http(
+                &addr,
+                &format!(
+                    "POST /register HTTP/1.1\r\nHost: test\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{}\r\n{}",
+                    body.len(),
+                    extra,
+                    body
+                ),
+            )
+        };
+        assert_eq!(
+            http_status(&register("x-ply-token: registry-secret\r\n")),
+            200
+        );
+        assert_eq!(
+            http_status(&register("Authorization: Bearer registry-secret\r\n")),
+            403
+        );
+        assert_eq!(
+            http_status(&register(&format!("x-ply-token: {}\r\n", key))),
+            403
+        );
+    }
+
+    #[test]
+    fn v1_key_admin_against_live_server() {
+        let dir = tmp_dir("reload");
+        let (rec_a, key_a) = KeyStore::load(&dir).create("first", 100);
+        let state = test_state(dir.clone(), test_cfg());
+        let addr = serve(state);
+        assert_eq!(http_status(&get_models(&addr, Some(&key_a))), 200);
+        // A key created by a separate process (a fresh store over the
+        // same dir, as the CLI does) is picked up by the running
+        // server via the keys.json reload — no restart, no IPC.
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        let (_rec_b, key_b) = KeyStore::load(&dir).create("second", 200);
+        assert_eq!(http_status(&get_models(&addr, Some(&key_b))), 200);
+        // Revocation by that separate process takes effect the same
+        // way, with the same indistinguishable 401.
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        assert!(KeyStore::load(&dir).revoke(&rec_a.id));
+        let resp = get_models(&addr, Some(&key_a));
+        assert_eq!(http_status(&resp), 401);
+        assert_eq!(http_body(&resp)["error"]["code"], "invalid_api_key");
+    }
+
+    #[test]
+    fn v1_request_counting() {
+        let dir = tmp_dir("count");
+        let (rec, key) = KeyStore::load(&dir).create("counter", 100);
+        let state = test_state(dir.clone(), test_cfg());
+        let addr = serve(state.clone());
+        // A failed authentication does not count.
+        let _ = get_models(&addr, Some("ply-wrong"));
+        for _ in 0..3 {
+            assert_eq!(http_status(&get_models(&addr, Some(&key))), 200);
+        }
+        {
+            let mut st = state.lock().unwrap();
+            let k = st.keys.keys.iter().find(|k| k.id == rec.id).unwrap();
+            assert_eq!(k.request_count, 3);
+            assert!(k.last_used_at > 0);
+            st.keys.save();
+        }
+        let reloaded = KeyStore::load(&dir);
+        let k = reloaded.keys.iter().find(|k| k.id == rec.id).unwrap();
+        assert_eq!(k.request_count, 3);
+        assert!(k.last_used_at > 0);
+    }
+
+    #[test]
+    fn keys_file_stores_hashes_only() {
+        let dir = tmp_dir("hashonly");
+        let (rec, plain) = KeyStore::load(&dir).create("secretive", 100);
+        assert!(plain.starts_with("ply-"));
+        assert_eq!(plain.len(), 4 + 48);
+        assert_eq!(rec.id.len(), 8);
+        assert_eq!(rec.key_hash, sha256_hex(plain.as_bytes()));
+        let text = std::fs::read_to_string(dir.join("keys.json")).unwrap();
+        assert!(
+            !text.contains(&plain),
+            "plaintext key must never be written to keys.json"
+        );
+        assert!(text.contains(&rec.key_hash));
+    }
+
+    /// A fake serving endpoint: captures the forwarded body, then
+    /// replies with a chunked SSE-style stream in two flushes
+    /// separated by a delay.
+    fn fake_driver() -> (String, Arc<Mutex<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let captured = Arc::new(Mutex::new(String::new()));
+        let cap = Arc::clone(&captured);
+        std::thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut buf: Vec<u8> = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let header_end = loop {
+                    let n = s.read(&mut chunk).unwrap();
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(p) = find_subslice(&buf, b"\r\n\r\n") {
+                        break p + 4;
+                    }
+                };
+                let head = String::from_utf8_lossy(&buf[..header_end]).to_lowercase();
+                let clen: usize = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .and_then(|v| v.trim().parse().ok())
+                    .unwrap_or(0);
+                let mut body = buf[header_end..].to_vec();
+                while body.len() < clen {
+                    let n = s.read(&mut chunk).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    body.extend_from_slice(&chunk[..n]);
+                }
+                body.truncate(clen);
+                *cap.lock().unwrap() = String::from_utf8_lossy(&body).to_string();
+                let part1 = "data: {\"n\":1}\n\n";
+                let part2 = "data: [DONE]\n\n";
+                s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n")
+                    .unwrap();
+                s.write_all(format!("{:x}\r\n{}\r\n", part1.len(), part1).as_bytes())
+                    .unwrap();
+                s.flush().unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(800));
+                s.write_all(format!("{:x}\r\n{}\r\n0\r\n\r\n", part2.len(), part2).as_bytes())
+                    .unwrap();
+                s.flush().unwrap();
+            }
+        });
+        (url, captured)
+    }
+
+    #[test]
+    fn v1_proxy_streams_verbatim() {
+        let dir = tmp_dir("proxy");
+        let (_rec, key) = KeyStore::load(&dir).create("streamer", 100);
+        let (driver_url, captured) = fake_driver();
+        let mut cfg = test_cfg();
+        cfg.driver_url = Some(driver_url);
+        let state = test_state(dir, cfg);
+        set_plan(&state, "qwen-0.5b", 777);
+        let addr = serve(state);
+        let payload =
+            "{\"model\":\"qwen-0.5b\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+        let mut s = TcpStream::connect(&addr).unwrap();
+        s.write_all(
+            format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: test\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                key,
+                payload.len(),
+                payload
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        s.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        // The first chunk must arrive well before the endpoint sends
+        // the second (800 ms later): that is what makes the relay a
+        // stream rather than a buffered copy.
+        let mut acc: Vec<u8> = Vec::new();
+        let mut buf = [0u8; 4096];
+        let started = std::time::Instant::now();
+        while !String::from_utf8_lossy(&acc).contains("\"n\":1") {
+            let n = s.read(&mut buf).unwrap();
+            assert!(n > 0, "gateway closed before the first chunk");
+            acc.extend_from_slice(&buf[..n]);
+            assert!(
+                started.elapsed() < std::time::Duration::from_millis(700),
+                "first chunk arrived too late to prove streaming"
+            );
+        }
+        assert!(!String::from_utf8_lossy(&acc).contains("[DONE]"));
+        loop {
+            match s.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => acc.extend_from_slice(&buf[..n]),
+                Err(_) => break,
+            }
+        }
+        let full = String::from_utf8_lossy(&acc).to_string();
+        assert!(full.starts_with("HTTP/1.1 200"), "status relayed: {}", full);
+        assert!(full.contains("data: {\"n\":1}"), "chunk 1 verbatim: {}", full);
+        assert!(full.contains("data: [DONE]"), "chunk 2 verbatim: {}", full);
+        assert!(
+            full.to_lowercase().contains("transfer-encoding: chunked"),
+            "chunked framing preserved: {}",
+            full
+        );
+        // The endpoint received the client's JSON body byte for byte.
+        assert_eq!(*captured.lock().unwrap(), payload);
+    }
+
+    #[test]
+    fn v1_proxy_503_shapes() {
+        // Plan serving, but no serving endpoint configured.
+        let dir = tmp_dir("nodriver");
+        let (_rec, key) = KeyStore::load(&dir).create("tester", 100);
+        let state = test_state(dir, test_cfg());
+        set_plan(&state, "qwen-0.5b", 777);
+        let addr = serve(state);
+        let resp = post_completion(&addr, "/v1/chat/completions", &key, "{}");
+        assert_eq!(http_status(&resp), 503);
+        let body = http_body(&resp);
+        assert_eq!(body["error"]["type"], "server_error");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("PLY_DRIVER_URL"),
+            "message names the cause: {}",
+            body
+        );
+        // Endpoint configured, but no tier is serving.
+        let dir2 = tmp_dir("notier");
+        let (_rec2, key2) = KeyStore::load(&dir2).create("tester", 100);
+        let mut cfg2 = test_cfg();
+        cfg2.driver_url = Some("http://127.0.0.1:1".to_string());
+        let state2 = test_state(dir2, cfg2);
+        let addr2 = serve(state2);
+        let resp2 = post_completion(&addr2, "/v1/completions", &key2, "{}");
+        assert_eq!(http_status(&resp2), 503);
+        assert!(
+            http_body(&resp2)["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("no tier"),
+            "message names the cause: {}",
+            resp2
+        );
+        // Endpoint configured and tier serving, but the endpoint
+        // refuses the connection.
+        let dir3 = tmp_dir("unreach");
+        let (_rec3, key3) = KeyStore::load(&dir3).create("tester", 100);
+        let mut cfg3 = test_cfg();
+        cfg3.driver_url = Some("http://127.0.0.1:1".to_string());
+        let state3 = test_state(dir3, cfg3);
+        set_plan(&state3, "qwen-0.5b", 777);
+        let addr3 = serve(state3);
+        let resp3 = post_completion(&addr3, "/v1/chat/completions", &key3, "{}");
+        assert_eq!(http_status(&resp3), 503);
+        assert!(
+            http_body(&resp3)["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("unreachable"),
+            "message names the cause: {}",
+            resp3
+        );
     }
 }

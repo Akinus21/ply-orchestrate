@@ -47,12 +47,67 @@ brew services start ply-orchestrate
 
 Config is env only: `PLY_PORT` (7950), `PLY_STATE_DIR`
 (`~/.local/share/ply-orchestrate`, holds `workers.json`, `plan.json`,
-`events.log`), `PLY_TIERS` (alternate manifest), `PLY_TOKEN` (optional
-shared registration token).
+`events.log`, `keys.json`), `PLY_TIERS` (alternate manifest),
+`PLY_TOKEN` (optional shared token for the registry/control plane
+only — it does not authenticate the `/v1` API), `PLY_DRIVER_URL`
+(the OpenAI gateway's serving pipeline endpoint, below).
 
 API: `GET /health`, `POST /register`, `POST /heartbeat`,
 `POST /deregister`, `GET /workers`, `GET /capacity`, `GET /plan`,
-`GET /v1/models` (the stable client name is `ply-auto`).
+plus the OpenAI-compatible gateway below.
+
+## OpenAI gateway
+
+Orchestrate exposes an OpenAI-compatible API so off-the-shelf tools
+can point at the pool:
+
+- `GET /v1/models` — the model list is the plan: one entry whose
+  `id` is the tier the pool is currently serving (empty list when
+  no tier is serving).
+- `POST /v1/chat/completions`, `POST /v1/completions` — proxied,
+  streaming (SSE passes through chunk-by-chunk), to the serving
+  pipeline endpoint named by `PLY_DRIVER_URL`. When no tier is
+  serving, no endpoint is configured, or the endpoint is
+  unreachable, the answer is a `503` with an OpenAI-style
+  `{"error": {...}}` body naming the cause.
+
+**Auth is per-consumer API keys, OpenAI-style** — separate from the
+registry token. Clients send `Authorization: Bearer <key>`. Keys
+are managed with CLI subcommands against the state dir:
+
+```bash
+ply-orchestrate keys create <name>   # prints the key ONCE; store it then
+ply-orchestrate keys list            # id, name, created, revoked, requests, last used
+ply-orchestrate keys revoke <id>
+```
+
+Keys look like `ply-` + 48 hex chars. `keys.json` in the state dir
+stores **SHA-256 hashes only**, plus per-key attribution
+(`request_count`, `last_used_at`). The running server reloads
+`keys.json` when the file changes, so create/revoke work against a
+live server with no restart and no IPC. Usage counts are updated
+in memory on every authenticated `/v1` request and flushed to disk
+at most every ~10 s — a crash may lose a few counts rather than
+paying an fsync per request. Missing, unknown, and revoked keys
+all get the same `401 {"error":{"message":"invalid api
+key","type":"invalid_request_error","code":"invalid_api_key"}}`.
+The planes are separate credentials: `PLY_TOKEN` never
+authenticates `/v1`, and an API key never authenticates registry
+routes. Where the server is exposed through a tunnel, the tunnel
+provides transport only — the API-key check at this endpoint is
+the access control for the API.
+
+**Serving shape.** The gateway itself holds no weights and no
+model file: it authenticates the key, answers `/v1/models` from
+the plan, and proxies completion bytes. `PLY_DRIVER_URL` is the
+gateway's integration point for the serving pipeline — the native
+per-stage runtime in which the first stage embeds, each stage runs
+only its own layers, and the last stage samples (see
+[docs/design-product.md](docs/design-product.md), "Revised serving
+design"). No machine ever holds the whole model file; the endpoint
+will be re-aimed at the gateway's own stage-driver as the native
+runtime lands. Until then, completions answer `503` unless an
+endpoint is configured.
 
 Current limits: registry transport is HTTP/1.1 JSON (the gRPC design in
 docs/design-m1.md is a later step; the JSON shapes are the contract);
