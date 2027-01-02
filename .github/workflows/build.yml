@@ -128,6 +128,14 @@ jobs:
 
           git add Cargo.toml Cargo.lock
           git commit -m "Bump crate version to $NEW_TAG [skip ci]" || echo "crate version already in sync"
+          # main may have moved while this run built (e.g. docs
+          # commits, which are [skip ci] and start no run of their
+          # own). Rebase the version bump (if any) onto current main
+          # so the push below is a fast-forward instead of a
+          # rejected non-fast-forward. With no local commit this
+          # simply advances HEAD to main.
+          git fetch origin main
+          git rebase origin/main || { git rebase --abort; echo "ERROR: version bump does not rebase onto current main"; exit 1; }
           git push origin HEAD:main
 
           git tag -a "$NEW_TAG" -m "Release $NEW_TAG"
