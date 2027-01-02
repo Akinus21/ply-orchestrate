@@ -380,6 +380,15 @@ Surface:
   the API; an API key does not register workers. Two planes, two
   credentials, neither substitutes for the other.
 
+Request flow (confirmed by Gabriel, Jan 2, 2027, in his own
+words): AI tools point at the endpoint; the request goes to the
+orchestrator; the orchestrator begins the inference, which sends
+it out to all the workers; the orchestrator gets the answer back
+and serves it back to the requester through the OpenAI protocol.
+His confirmation covers this flow and the API-key model above.
+It is NOT a ruling on the RPC-era driver deviation below, which
+stays an open decision until he addresses it directly.
+
 Placement:
 - The gateway lives in ply-orchestrate (it already serves threaded
   per-connection, so a streaming proxy does not block heartbeats):
