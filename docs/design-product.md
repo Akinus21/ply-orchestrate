@@ -271,3 +271,34 @@ Implementation lands in ply-agent 0.3.0 (offer math + utilisation /
 temperature / external-process sampling in the heartbeat probe, and a
 SIGSTOP/SIGCONT pause-resume governor around the supervised
 ggml-rpc-server). CPU-only machines are unaffected.
+
+## Continuous headroom reporting, damped planning (Gabriel, Jan 2, 2027)
+
+The governor and the capacity system are one mechanism, not two:
+
+- Headroom is the capacity signal. Because an agent's offer is only
+  what its machine has free right now, and that changes as the owner
+  uses the machine, registration is not a one-time figure. Every
+  agent reports its current available capacity on every heartbeat
+  (GPU free VRAM / utilisation / temperature, available RAM, the
+  recomputed offer, busy/yielding state), and the server's capacity
+  snapshot is the live aggregate of those reports. The pool's total
+  capacity is a fluctuating number by design.
+- Planning stays deliberate. The continuous stream feeds the Jan 1
+  damped planner unchanged: upgrades need a sustained stability
+  window (30 min default), tier changes respect a minimum dwell
+  (1 h), a shrinking worker first triggers a re-split of the SAME
+  model across the survivors after a grace period (10 min), and a
+  tier contraction happens only when the current model cannot be
+  placed at all. Reported constantly, acted on slowly.
+- Reporting must itself be a good neighbor: the expensive parts of
+  the probe (CPU benchmark, hardware identity) are measured once and
+  cached; only the cheap dynamic headroom fields refresh per
+  heartbeat.
+
+Status: v0.1 already implements the loop (heartbeat carries a fresh
+probe; the server replaces the stored probe and re-plans on every
+heartbeat, and /capacity exposes the live snapshot). ply-agent
+0.3.0 adds the governor sampling (utilisation, temperature, external
+processes), the headroom offer math, and the static/dynamic probe
+split.
