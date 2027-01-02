@@ -345,3 +345,59 @@ live registration, then places across everyone who arrived. The
 window applies only to the first placement: restarts of a pool
 with restored workers place immediately (their registrations are
 already old), and existing plans are never churned by it.
+
+## OpenAI-compatible endpoint (first-class requirement, Gabriel, Jan 2, 2027)
+
+Ply serves an OpenAI-compatible HTTP API from the server side, so
+off-the-shelf AI tools can point at Ply and the request is executed
+by the worker pool's layer split. The endpoint is the product
+surface; the pool is the engine. It was implied by the design from
+the start; Gabriel stated it as a deliverable on Jan 2, 2027.
+
+Surface:
+- `POST /v1/chat/completions` (including streaming responses),
+  `POST /v1/completions`, `GET /v1/models`, behaving the way
+  OpenAI clients expect (including OpenAI-style error bodies).
+- `/v1/models` reflects the tier the pool is CURRENTLY serving
+  (the plan's tier id), so a client sees the model the pool can
+  actually answer for. No plan -> empty list / 503 on completions.
+- Auth inherits the deployment gate: the token check accepts the
+  token as `x-ply-token` or as an OpenAI-style
+  `Authorization: Bearer <token>` (that is how off-the-shelf
+  clients present an api_key), and at ply.akinus21.com the Caddy
+  gate applies to /v1/* exactly as to the registry reads. The
+  endpoint must never become an unauthenticated public inference
+  API.
+
+Placement:
+- The gateway lives in ply-orchestrate (it already serves threaded
+  per-connection, so a streaming proxy does not block heartbeats):
+  it answers /v1/models from the plan and reverse-proxies
+  completions, streaming, to a SERVING DRIVER.
+- The driver is a separate component in the RPC era: a
+  llama-server process configured from the live plan (--rpc = the
+  assigned stages' endpoints, -ngl = the tier's layers, the tier's
+  GGUF), supervised alongside the container deployment. On a plan
+  change it is restarted against the new plan; tier changes are
+  already deliberate and rare, so driver restarts inherit that
+  cadence. Orchestrate itself still holds no weights and does no
+  inference — it proxies bytes.
+
+Named tension, on the record: in the RPC era the DRIVER host holds
+the tier's GGUF file (llama-server reads the model to slice
+tensors to the RPC workers; the workers do the compute and hold
+their layer sections). That is a storage deviation from the
+strictest reading of the Jan 1 no-weights-on-the-server rule, and
+it retires with the native Candle runtime, where the gateway hands
+the request to the first-stage worker and no single machine holds
+the whole model in any form. The deviation is accepted for the
+RPC-era endpoint, explicitly, not silently.
+
+Acceptance extension: an off-the-shelf OpenAI client pointed at
+the endpoint (base_url + token as api_key) receives a completion
+served by the split, and /v1/models names the tier the pool is
+serving at that moment.
+
+Sequencing: gateway code lands as ply-orchestrate 0.3.0 after the
+two-worker acceptance test (it does not destabilise that work);
+the Bloom driver container follows, then the client acceptance.
