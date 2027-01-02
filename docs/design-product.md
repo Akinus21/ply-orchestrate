@@ -514,10 +514,18 @@ the website, not three separate features:
    already designed (hashed at rest, per-key usage, revocable);
    further keys are managed from the account page.
 3. The user downloads the Ply worker (ply-agent) from the
-   site. The worker a user downloads and runs belongs to their
-   account by construction — the download is where the account
-   binding travels — and their contributed machines show under
-   that account.
+   site.
+4. The user registers the worker with the Ply network, SIGNING
+   IN with their user account to do so. The worker's
+   registration is authenticated by the account sign-in, and
+   that sign-in is what ties the machine to the account; the
+   machine then shows under that account. (The exact sign-in
+   ceremony for a headless agent — browser-based approval,
+   one-time code from the account page, or credentials entered
+   in the agent — is the remaining implementation choice; that
+   registration is account-authenticated is settled.)
+5. Only then can the user use the inference (access model
+   below).
 
 "Granted" is a distinct step in his flow: registration alone
 does not mint the key or enable the download. Who or what
@@ -525,18 +533,48 @@ grants (Gabriel manually, or automatic criteria) is still open
 (see question 4 below); that a grant step exists is settled by
 the flow as stated.
 
+### Access model: contribution is the price of admission
+
+Gabriel's rule, stated plainly (Jan 2, 2027): "I only want
+people to be able to use the inference that are contributing."
+An account and an API key are NOT sufficient on their own. The
+key's account must have a registered, contributing worker
+before the key can call the inference endpoint. Enforcement is
+at the endpoint: every /v1 request resolves key -> account ->
+live contribution check, alongside the key's own validity.
+
+How the standing check is designed (under his rule):
+- "Contributing" = the account has at least one worker with a
+  live registration lease that is available to serve. Holding a
+  stage assignment is NOT required — assignment is the
+  planner's choice, and a contributor is not punished because
+  the pool did not need their machine for the current tier.
+  A worker in good-neighbor yield still counts: it is offered
+  and momentarily paused for its owner's own use, which is the
+  governor working as designed.
+- When contribution stops (last worker deregisters or its
+  lease expires), inference access for that account's keys
+  suspends after a short grace window (default 15 minutes,
+  tunable) that rides out reboots and network blips; requests
+  already in flight complete. After the grace, /v1 calls fail
+  with a 403 OpenAI-style error (code
+  `contributor_inactive`) that says the account has no live
+  contributing worker. Access returns automatically when a
+  worker registers again — no re-grant, no new key.
+- Operator keys issued through the `keys` CLI are the standing
+  exception: they are the admin/bootstrap path, not account
+  keys, and are not subject to the contribution check. Account
+  keys, including the one minted at grant, always are.
+
 Open design questions — recorded, NOT silently decided (Gabriel
 was mid-thought when he stated the requirement; his answers or
 the build-time proposal below govern):
-1. Account <-> agent linking. The flow above settles the
-   shape: the binding travels WITH the download from the
-   account, so the installed worker belongs to the account from
-   its first registration. Remaining implementation choice
-   (open): the personalized download itself (the served package
-   carries the account's enrollment credential) vs a stock
-   package plus a per-account install command/token shown on
-   the download page (PLY_ENROLL_TOKEN). A device-code approval
-   flow remains possible later polish. Until linking exists,
+1. Account <-> agent linking. Settled by step 4 of the flow:
+   worker registration is authenticated by the account sign-in,
+   and that is the tie. Remaining implementation choice (open):
+   the sign-in ceremony for a headless agent — browser-based
+   approval, a one-time code from the account page, or
+   credentials entered in the agent. Until linking exists,
    workers on Gabriel's own machines are the closed pool they
    are today.
 2. Account page contents. PROPOSAL (unconfirmed): their
