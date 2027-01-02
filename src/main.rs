@@ -46,6 +46,17 @@ pub struct Tier {
     pub min_worker_gb: f64,
     pub min_tok_s: f64,
     pub kv_gb_per_1k_ctx: f64,
+    /// True when the native per-stage runtime (ply-agent's slice
+    /// runtime) can serve this tier's architecture. Native
+    /// assignments are only issued for native tiers to agents that
+    /// report a native-capable version.
+    #[serde(default)]
+    pub native: bool,
+    /// Where the stage driver fetches this tier's tokenizer.json
+    /// (vocabulary data — token strings and merge rules; NOT model
+    /// weights and NOT a model file).
+    #[serde(default)]
+    pub tokenizer_url: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -74,6 +85,11 @@ pub struct Worker {
     pub runtime_status: String,
     pub registered_at: u64,
     pub last_seen: u64,
+    /// host:port of the worker's native stage server, advertised by
+    /// the agent while a native stage is live (None otherwise). The
+    /// stage driver dials stages at these addresses.
+    #[serde(default)]
+    pub stage_addr: Option<String>,
 }
 
 impl Worker {
@@ -137,6 +153,12 @@ pub struct Assignment {
     pub slice_gb: f64,
     pub is_first: bool,
     pub is_last: bool,
+    /// "native" when this stage must be served by the agent's
+    /// native per-stage runtime (slice range-fetched, stage run
+    /// in-process); None for the ggml-rpc path. Issued only when
+    /// the tier is native-capable AND the agent reports a
+    /// native-capable version (>= 0.4.0).
+    pub runtime: Option<String>,
 }
 
 #[derive(Clone)]
@@ -643,10 +665,43 @@ fn replan(state: &mut State, t: u64) {
     }
 }
 
+/// Parse an agent_version probe string ("0.4.0") into (major, minor,
+/// patch). Non-numeric suffixes are ignored per component.
+fn parse_version(v: &str) -> (u64, u64, u64) {
+    let mut parts = v.split('.').map(|p| {
+        p.chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect::<String>()
+            .parse::<u64>()
+            .unwrap_or(0)
+    });
+    (
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+    )
+}
+
+/// The native per-stage runtime shipped in ply-agent 0.4.0; an agent
+/// is native-capable iff its reported version is >= that.
+pub fn agent_native_capable(probe: &serde_json::Value) -> bool {
+    probe
+        .get("agent_version")
+        .and_then(|v| v.as_str())
+        .map(|v| parse_version(v) >= (0, 4, 0))
+        .unwrap_or(false)
+}
+
 fn assignment_for(state: &State, worker_id: &str) -> Option<Assignment> {
     let stage = state.plan.stages.iter().find(|s| s.worker_id == worker_id)?;
     let tier_id = state.plan.tier_id.as_ref()?;
     let tier = tier_by_id(&state.tiers, tier_id)?;
+    let native = tier.native
+        && state
+            .workers
+            .get(worker_id)
+            .map(|w| agent_native_capable(&w.probe))
+            .unwrap_or(false);
     Some(Assignment {
         tier_id: tier.id.clone(),
         model: tier.model.clone(),
@@ -657,6 +712,11 @@ fn assignment_for(state: &State, worker_id: &str) -> Option<Assignment> {
         slice_gb: stage.slice_gb,
         is_first: stage.is_first,
         is_last: stage.is_last,
+        runtime: if native {
+            Some("native".to_string())
+        } else {
+            None
+        },
     })
 }
 
@@ -1078,6 +1138,721 @@ fn proxy_to_driver(
     ProxyOutcome::Done
 }
 
+// ---------- stage driver (the serving pipeline endpoint) ----------
+//
+// The driver is what PLY_DRIVER_URL points at: a loopback listener
+// (PLY_DRIVER_ADDR, default 127.0.0.1:7951) inside this same process
+// that executes completion requests by driving the plan's stages —
+// stage 0 embeds, each stage runs only its own layers, the last
+// stage samples — and speaks the OpenAI protocol back to the
+// gateway. It holds NO weights and NO model file. The only
+// model-adjacent artifact it keeps is the tier's tokenizer.json,
+// which is vocabulary data (token strings and merge rules, a few MB
+// of JSON), downloaded once from the tier's `tokenizer_url` into the
+// state dir and cached. Tokenization and orchestration are not
+// weights; the model itself exists only as slices on the workers.
+//
+// Generation is greedy: the stages' /sample returns the argmax
+// token. Sampling parameters in requests (temperature, top_p, ...)
+// are accepted for client compatibility but do not change the
+// output in this runtime.
+
+const DRIVER_DEFAULT_MAX_TOKENS: u64 = 256;
+const DRIVER_MAX_TOKENS_CAP: u64 = 1024;
+const QWEN_CHATML_SYSTEM: &str =
+    "You are Qwen, created by Alibaba Cloud. You are a helpful assistant.";
+
+/// Wrap OpenAI chat messages in the Qwen2.5 ChatML template. If the
+/// conversation has no system message, Qwen2.5's default system
+/// prompt is supplied, matching the model's own chat template.
+pub fn chatml_prompt(messages: &[serde_json::Value]) -> Result<String, String> {
+    if messages.is_empty() {
+        return Err("messages must not be empty".to_string());
+    }
+    let mut out = String::new();
+    let has_system = messages
+        .iter()
+        .any(|m| m.get("role").and_then(|r| r.as_str()) == Some("system"));
+    if !has_system {
+        out.push_str("<|im_start|>system\n");
+        out.push_str(QWEN_CHATML_SYSTEM);
+        out.push_str("<|im_end|>\n");
+    }
+    for m in messages {
+        let role = m
+            .get("role")
+            .and_then(|r| r.as_str())
+            .ok_or("each message needs a role")?;
+        let content = match m.get("content") {
+            Some(serde_json::Value::String(s)) => s.clone(),
+            Some(serde_json::Value::Array(parts)) => {
+                let mut s = String::new();
+                for p in parts {
+                    if let Some(t) = p.get("text").and_then(|t| t.as_str()) {
+                        s.push_str(t);
+                    }
+                }
+                s
+            }
+            _ => return Err("each message needs string content".to_string()),
+        };
+        out.push_str(&format!("<|im_start|>{}\n{}<|im_end|>\n", role, content));
+    }
+    out.push_str("<|im_start|>assistant\n");
+    Ok(out)
+}
+
+/// Incremental decode for streaming: decode all ids so far and emit
+/// only the newly decodable suffix. Falls back to a common-prefix
+/// diff if a decode ever rewrites an earlier character (partial
+/// UTF-8 sequences at token boundaries).
+pub fn decode_delta(
+    tokenizer: &tokenizers::Tokenizer,
+    ids: &[u32],
+    emitted: &mut String,
+) -> String {
+    let full = tokenizer.decode(ids, true).unwrap_or_default();
+    if let Some(rest) = full.strip_prefix(emitted.as_str()) {
+        let d = rest.to_string();
+        *emitted = full;
+        return d;
+    }
+    let mut n = 0usize;
+    for (a, b) in emitted.chars().zip(full.chars()) {
+        if a == b {
+            n += a.len_utf8();
+        } else {
+            break;
+        }
+    }
+    let d = full[n..].to_string();
+    *emitted = full;
+    d
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Finish {
+    Stop,
+    Length,
+}
+
+impl Finish {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Finish::Stop => "stop",
+            Finish::Length => "length",
+        }
+    }
+}
+
+/// One HTTP call to a stage server (raw TCP: stages speak plain
+/// HTTP/1.1 with Content-Length and Connection: close).
+fn stage_post(
+    addr: &str,
+    path: &str,
+    content_type: &str,
+    body: &[u8],
+) -> Result<(u16, Vec<u8>), String> {
+    let mut s = TcpStream::connect(addr)
+        .map_err(|e| format!("stage {}: connect: {}", addr, e))?;
+    let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(300)));
+    let _ = s.set_write_timeout(Some(std::time::Duration::from_secs(60)));
+    let req = format!(
+        "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        path,
+        addr,
+        content_type,
+        body.len()
+    );
+    s.write_all(req.as_bytes())
+        .and_then(|_| s.write_all(body))
+        .map_err(|e| format!("stage {}: write: {}", addr, e))?;
+    let mut buf: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 16384];
+    let header_end = loop {
+        let n = s
+            .read(&mut chunk)
+            .map_err(|e| format!("stage {}: read: {}", addr, e))?;
+        if n == 0 {
+            return Err(format!("stage {}: closed without a response", addr));
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(p) = find_subslice(&buf, b"\r\n\r\n") {
+            break p + 4;
+        }
+        if buf.len() > 1_000_000 {
+            return Err(format!("stage {}: response head too large", addr));
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..header_end]).to_lowercase();
+    let status: u16 = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|v| v.parse().ok())
+        .ok_or_else(|| format!("stage {}: malformed status line", addr))?;
+    let content_len: usize = head
+        .lines()
+        .find_map(|l| l.strip_prefix("content-length:"))
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0);
+    let mut body_bytes = buf[header_end..].to_vec();
+    while body_bytes.len() < content_len {
+        let n = s
+            .read(&mut chunk)
+            .map_err(|e| format!("stage {}: read body: {}", addr, e))?;
+        if n == 0 {
+            break;
+        }
+        body_bytes.extend_from_slice(&chunk[..n]);
+    }
+    body_bytes.truncate(content_len);
+    Ok((status, body_bytes))
+}
+
+fn stage_call(
+    addr: &str,
+    path: &str,
+    content_type: &str,
+    body: &[u8],
+) -> Result<Vec<u8>, String> {
+    let (status, bytes) = stage_post(addr, path, content_type, body)?;
+    if status != 200 {
+        return Err(format!(
+            "stage {} {} -> HTTP {}: {}",
+            addr,
+            path,
+            status,
+            String::from_utf8_lossy(&bytes)
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Drive one greedy generation through the stage pipeline: reset all
+/// stages, prefill via stage 0's /embed + /forward through the rest,
+/// then per token /sample at the last stage and feed the token back
+/// through /embed. `on_token` fires for each generated (non-stop)
+/// token. Returns the generated ids and why generation ended.
+pub fn pipeline_tokens(
+    stage_addrs: &[String],
+    seq: &str,
+    prompt_ids: &[u32],
+    max_tokens: usize,
+    stop_ids: &[u32],
+    mut on_token: impl FnMut(u32),
+) -> Result<(Vec<u32>, Finish), String> {
+    if stage_addrs.is_empty() {
+        return Err("plan has no stages".to_string());
+    }
+    let q = format!("?seq={}", seq);
+    for addr in stage_addrs {
+        stage_call(addr, &format!("/reset{}", q), "application/json", b"")?;
+    }
+    let first = &stage_addrs[0];
+    let last = &stage_addrs[stage_addrs.len() - 1];
+    let embed = |ids: &[u32]| -> Result<Vec<u8>, String> {
+        let body = serde_json::json!({"token_ids": ids}).to_string();
+        stage_call(
+            first,
+            &format!("/embed{}", q),
+            "application/json",
+            body.as_bytes(),
+        )
+    };
+    let forward_all = |mut hidden: Vec<u8>| -> Result<Vec<u8>, String> {
+        for addr in &stage_addrs[1..] {
+            hidden = stage_call(
+                addr,
+                &format!("/forward{}", q),
+                "application/octet-stream",
+                &hidden,
+            )?;
+        }
+        Ok(hidden)
+    };
+    let mut hidden = forward_all(embed(prompt_ids)?)?;
+    let mut generated: Vec<u32> = Vec::new();
+    for _ in 0..max_tokens {
+        let resp = stage_call(
+            last,
+            &format!("/sample{}", q),
+            "application/octet-stream",
+            &hidden,
+        )?;
+        let v: serde_json::Value =
+            serde_json::from_slice(&resp).map_err(|e| format!("stage sample reply: {}", e))?;
+        let token = v
+            .get("token")
+            .and_then(|t| t.as_u64())
+            .ok_or("stage sample reply missing token")? as u32;
+        if stop_ids.contains(&token) {
+            return Ok((generated, Finish::Stop));
+        }
+        generated.push(token);
+        on_token(token);
+        if generated.len() >= max_tokens {
+            break;
+        }
+        hidden = forward_all(embed(&[token])?)?;
+    }
+    Ok((generated, Finish::Length))
+}
+
+/// Download a URL's body (plain GET; redirects followed by ureq).
+/// Used only for tokenizer.json — vocabulary data, never weights.
+/// TLS roots are WebPKI by default; PLY_TLS_PLATFORM_ROOTS selects
+/// the platform verifier (system root store) for networks whose TLS
+/// is intercepted by a proxy CA the machine itself trusts.
+fn http_get_bytes(url: &str) -> Result<Vec<u8>, String> {
+    let mut tls = ureq::tls::TlsConfig::builder();
+    if std::env::var_os("PLY_TLS_PLATFORM_ROOTS").is_some() {
+        tls = tls.root_certs(ureq::tls::RootCerts::PlatformVerifier);
+    }
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(std::time::Duration::from_secs(120)))
+        .http_status_as_error(false)
+        .tls_config(tls.build())
+        .build()
+        .into();
+    let mut resp = agent
+        .get(url)
+        .call()
+        .map_err(|e| format!("GET {}: {}", url, e))?;
+    let status = resp.status().as_u16();
+    if status != 200 {
+        return Err(format!("GET {} -> HTTP {}", url, status));
+    }
+    let mut body = Vec::new();
+    resp.body_mut()
+        .as_reader()
+        .read_to_end(&mut body)
+        .map_err(|e| format!("read {}: {}", url, e))?;
+    Ok(body)
+}
+
+pub struct Driver {
+    state: Arc<Mutex<State>>,
+    tokenizers: Mutex<HashMap<String, Arc<tokenizers::Tokenizer>>>,
+    seq_counter: std::sync::atomic::AtomicU64,
+}
+
+#[derive(Debug)]
+struct ServingCtx {
+    tier: Tier,
+    stage_addrs: Vec<String>,
+}
+
+fn serving_ctx(state: &State) -> Result<ServingCtx, String> {
+    let tier_id = state
+        .plan
+        .tier_id
+        .clone()
+        .ok_or_else(|| "no tier is currently serving".to_string())?;
+    let tier = tier_by_id(&state.tiers, &tier_id)
+        .ok_or_else(|| format!("serving tier {} not in the manifest", tier_id))?
+        .clone();
+    if state.plan.stages.is_empty() {
+        return Err(format!("tier {} has an empty stage plan", tier_id));
+    }
+    let mut stage_addrs = Vec::with_capacity(state.plan.stages.len());
+    for s in &state.plan.stages {
+        let w = state
+            .workers
+            .get(&s.worker_id)
+            .ok_or_else(|| format!("stage worker {} is not registered", s.worker_id))?;
+        let addr = w.stage_addr.clone().ok_or_else(|| {
+            format!(
+                "stage worker {} has not advertised a native stage address",
+                s.worker_id
+            )
+        })?;
+        stage_addrs.push(addr);
+    }
+    Ok(ServingCtx { tier, stage_addrs })
+}
+
+impl Driver {
+    /// The tier's tokenizer, downloaded once from its tokenizer_url
+    /// and cached (memory + state dir). The file is vocabulary data —
+    /// token strings and merge rules — not model weights.
+    fn tokenizer_for(&self, tier: &Tier) -> Result<Arc<tokenizers::Tokenizer>, String> {
+        if let Some(t) = self.tokenizers.lock().unwrap().get(&tier.id) {
+            return Ok(Arc::clone(t));
+        }
+        let url = tier.tokenizer_url.as_ref().ok_or_else(|| {
+            format!("tier {} has no tokenizer_url in the manifest", tier.id)
+        })?;
+        let dir = {
+            let st = self.state.lock().unwrap();
+            st.dir.join("tokenizers")
+        };
+        let path = dir.join(format!("{}.json", tier.id));
+        if !path.exists() {
+            let bytes = http_get_bytes(url)?;
+            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            std::fs::write(&path, &bytes).map_err(|e| e.to_string())?;
+            println!(
+                "[ply-orchestrate] driver: cached tokenizer for {} ({} bytes of vocabulary data) at {}",
+                tier.id,
+                bytes.len(),
+                path.display()
+            );
+        }
+        let tok = tokenizers::Tokenizer::from_file(&path)
+            .map_err(|e| format!("load tokenizer {}: {}", path.display(), e))?;
+        let tok = Arc::new(tok);
+        self.tokenizers
+            .lock()
+            .unwrap()
+            .insert(tier.id.clone(), Arc::clone(&tok));
+        Ok(tok)
+    }
+}
+
+fn respond_ct(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8]) {
+    let reason = match status {
+        200 => "OK",
+        400 => "Bad Request",
+        404 => "Not Found",
+        503 => "Service Unavailable",
+        _ => "Internal Server Error",
+    };
+    let head = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        status,
+        reason,
+        content_type,
+        body.len()
+    );
+    let _ = stream.write_all(head.as_bytes());
+    let _ = stream.write_all(body);
+}
+
+fn driver_error(stream: &mut TcpStream, status: u16, message: &str) {
+    respond_ct(
+        stream,
+        status,
+        "application/json",
+        openai_error_json(message).as_bytes(),
+    );
+}
+
+fn write_chunk(stream: &mut TcpStream, data: &str) -> bool {
+    let framed = format!("{:x}\r\n{}\r\n", data.len(), data);
+    stream.write_all(framed.as_bytes()).is_ok() && stream.flush().is_ok()
+}
+
+fn chat_chunk(
+    id: &str,
+    created: u64,
+    model: &str,
+    delta: serde_json::Value,
+    finish: Option<&str>,
+) -> String {
+    serde_json::json!({
+        "id": id,
+        "object": "chat.completion.chunk",
+        "created": created,
+        "model": model,
+        "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]
+    })
+    .to_string()
+}
+
+fn completion_chunk(
+    id: &str,
+    created: u64,
+    model: &str,
+    text: &str,
+    finish: Option<&str>,
+) -> String {
+    serde_json::json!({
+        "id": id,
+        "object": "text_completion",
+        "created": created,
+        "model": model,
+        "choices": [{"index": 0, "text": text, "finish_reason": finish}]
+    })
+    .to_string()
+}
+
+fn driver_handle(drv: &Arc<Driver>, mut stream: TcpStream) {
+    let req = match read_request(&mut stream) {
+        Some(r) => r,
+        None => return,
+    };
+    let path = req.path.split('?').next().unwrap_or("").to_string();
+    let is_chat = match path.as_str() {
+        "/v1/chat/completions" => true,
+        "/v1/completions" => false,
+        _ => {
+            driver_error(&mut stream, 404, "unknown driver route");
+            return;
+        }
+    };
+    if req.method != "POST" {
+        driver_error(&mut stream, 400, "completions require POST");
+        return;
+    }
+    let body: serde_json::Value = match serde_json::from_str(&req.body) {
+        Ok(v) => v,
+        Err(e) => {
+            driver_error(&mut stream, 400, &format!("invalid JSON body: {}", e));
+            return;
+        }
+    };
+    let want_stream = body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
+    let max_tokens = body
+        .get("max_tokens")
+        .or_else(|| body.get("max_completion_tokens"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(DRIVER_DEFAULT_MAX_TOKENS)
+        .clamp(1, DRIVER_MAX_TOKENS_CAP) as usize;
+
+    // Snapshot the serving context under a short lock (replanning
+    // first so a just-formed plan is visible); generation itself
+    // runs lock-free.
+    let ctx = {
+        let mut st = drv.state.lock().unwrap();
+        replan(&mut st, now());
+        serving_ctx(&st)
+    };
+    let ctx = match ctx {
+        Ok(c) => c,
+        Err(e) => {
+            driver_error(&mut stream, 503, &e);
+            return;
+        }
+    };
+    let tokenizer = match drv.tokenizer_for(&ctx.tier) {
+        Ok(t) => t,
+        Err(e) => {
+            driver_error(&mut stream, 503, &e);
+            return;
+        }
+    };
+    let prompt_text = if is_chat {
+        let messages = match body.get("messages").and_then(|m| m.as_array()) {
+            Some(m) => m.clone(),
+            None => {
+                driver_error(&mut stream, 400, "chat completions require a messages array");
+                return;
+            }
+        };
+        match chatml_prompt(&messages) {
+            Ok(p) => p,
+            Err(e) => {
+                driver_error(&mut stream, 400, &e);
+                return;
+            }
+        }
+    } else {
+        match body.get("prompt").and_then(|p| p.as_str()) {
+            Some(p) => p.to_string(),
+            None => {
+                driver_error(&mut stream, 400, "completions require a string prompt");
+                return;
+            }
+        }
+    };
+    let prompt_ids: Vec<u32> = match tokenizer.encode(prompt_text.as_str(), false) {
+        Ok(enc) => enc.get_ids().to_vec(),
+        Err(e) => {
+            driver_error(&mut stream, 503, &format!("tokenize prompt: {}", e));
+            return;
+        }
+    };
+    if prompt_ids.is_empty() {
+        driver_error(&mut stream, 400, "prompt tokenizes to zero tokens");
+        return;
+    }
+    let mut stop_ids: Vec<u32> = ["<|im_end|>", "<|endoftext|>"]
+        .iter()
+        .filter_map(|t| tokenizer.token_to_id(t))
+        .collect();
+    if stop_ids.is_empty() {
+        stop_ids = vec![151645, 151643];
+    }
+    let created = now();
+    let model = ctx.tier.id.clone();
+    let req_id = format!(
+        "{}-{}-{}",
+        if is_chat { "chatcmpl" } else { "cmpl" },
+        created,
+        drv.seq_counter
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+    );
+    let seq = format!("drv-{}-{}", created, req_id.rsplit('-').next().unwrap_or("0"));
+
+    if !want_stream {
+        match pipeline_tokens(&ctx.stage_addrs, &seq, &prompt_ids, max_tokens, &stop_ids, |_| {}) {
+            Ok((generated, finish)) => {
+                let text = tokenizer.decode(&generated, true).unwrap_or_default();
+                let usage = serde_json::json!({
+                    "prompt_tokens": prompt_ids.len(),
+                    "completion_tokens": generated.len(),
+                    "total_tokens": prompt_ids.len() + generated.len()
+                });
+                let resp = if is_chat {
+                    serde_json::json!({
+                        "id": req_id, "object": "chat.completion", "created": created,
+                        "model": model,
+                        "choices": [{"index": 0,
+                            "message": {"role": "assistant", "content": text},
+                            "finish_reason": finish.as_str()}],
+                        "usage": usage
+                    })
+                } else {
+                    serde_json::json!({
+                        "id": req_id, "object": "text_completion", "created": created,
+                        "model": model,
+                        "choices": [{"index": 0, "text": text,
+                            "finish_reason": finish.as_str()}],
+                        "usage": usage
+                    })
+                };
+                respond_ct(
+                    &mut stream,
+                    200,
+                    "application/json",
+                    resp.to_string().as_bytes(),
+                );
+            }
+            Err(e) => driver_error(&mut stream, 503, &e),
+        }
+        return;
+    }
+
+    // Streaming: SSE headers go out only once the first token is in
+    // hand, so a pipeline failure before that still answers a clean
+    // 503 JSON instead of a broken stream.
+    let mut header_sent = false;
+    let mut gen_ids: Vec<u32> = Vec::new();
+    let mut emitted = String::new();
+    let stream_ref = &mut stream;
+    let result = pipeline_tokens(
+        &ctx.stage_addrs,
+        &seq,
+        &prompt_ids,
+        max_tokens,
+        &stop_ids,
+        |token| {
+            gen_ids.push(token);
+            if !header_sent {
+                let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                if stream_ref.write_all(head.as_bytes()).is_err() {
+                    return;
+                }
+                header_sent = true;
+                if is_chat {
+                    let first = chat_chunk(
+                        &req_id,
+                        created,
+                        &model,
+                        serde_json::json!({"role": "assistant", "content": ""}),
+                        None,
+                    );
+                    write_chunk(stream_ref, &format!("data: {}\n\n", first));
+                }
+            }
+            let delta = decode_delta(&tokenizer, &gen_ids, &mut emitted);
+            if delta.is_empty() {
+                return;
+            }
+            let chunk = if is_chat {
+                chat_chunk(
+                    &req_id,
+                    created,
+                    &model,
+                    serde_json::json!({"content": delta}),
+                    None,
+                )
+            } else {
+                completion_chunk(&req_id, created, &model, &delta, None)
+            };
+            write_chunk(stream_ref, &format!("data: {}\n\n", chunk));
+        },
+    );
+    match result {
+        Ok((_generated, finish)) => {
+            if !header_sent {
+                let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(head.as_bytes());
+                if is_chat {
+                    let first = chat_chunk(
+                        &req_id,
+                        created,
+                        &model,
+                        serde_json::json!({"role": "assistant", "content": ""}),
+                        None,
+                    );
+                    write_chunk(&mut stream, &format!("data: {}\n\n", first));
+                }
+            }
+            let final_chunk = if is_chat {
+                chat_chunk(
+                    &req_id,
+                    created,
+                    &model,
+                    serde_json::json!({}),
+                    Some(finish.as_str()),
+                )
+            } else {
+                completion_chunk(&req_id, created, &model, "", Some(finish.as_str()))
+            };
+            write_chunk(&mut stream, &format!("data: {}\n\n", final_chunk));
+            write_chunk(&mut stream, "data: [DONE]\n\n");
+            let _ = stream.write_all(b"0\r\n\r\n");
+        }
+        Err(e) => {
+            if header_sent {
+                // The stream is already committed; just end it.
+                let _ = stream.write_all(b"0\r\n\r\n");
+                eprintln!("[ply-orchestrate] driver: stream aborted mid-generation: {}", e);
+            } else {
+                driver_error(&mut stream, 503, &e);
+            }
+        }
+    }
+}
+
+/// The stage-driver listener: PLY_DRIVER_ADDR (default
+/// 127.0.0.1:7951). This is the endpoint PLY_DRIVER_URL names for
+/// the gateway; it is loopback-only by default because the gateway
+/// is the access-control point.
+fn driver_main(state: Arc<Mutex<State>>) {
+    let addr = std::env::var("PLY_DRIVER_ADDR")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "127.0.0.1:7951".to_string());
+    let listener = match TcpListener::bind(&addr) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("[ply-orchestrate] stage driver: bind {} failed: {}", addr, e);
+            return;
+        }
+    };
+    println!(
+        "[ply-orchestrate] stage driver listening on {} (serving pipeline endpoint)",
+        addr
+    );
+    let drv = Arc::new(Driver {
+        state,
+        tokenizers: Mutex::new(HashMap::new()),
+        seq_counter: std::sync::atomic::AtomicU64::new(0),
+    });
+    for stream in listener.incoming() {
+        match stream {
+            Ok(s) => {
+                let d = Arc::clone(&drv);
+                std::thread::spawn(move || driver_handle(&d, s));
+            }
+            Err(e) => eprintln!("[ply-orchestrate] driver accept error: {}", e),
+        }
+    }
+}
+
 // ---------- HTTP ----------
 
 struct Request {
@@ -1183,6 +1958,7 @@ fn worker_json(state: &State, w: &Worker) -> serde_json::Value {
         "state": if assigned { "assigned" } else { "available" },
         "probe": w.probe,
         "runtime_status": w.runtime_status,
+        "stage_addr": w.stage_addr,
         "registered_at": w.registered_at,
         "last_seen": w.last_seen
     })
@@ -1231,6 +2007,10 @@ fn handle(state: &Arc<Mutex<State>>, mut stream: TcpStream) {
                 .and_then(|v| v.as_str())
                 .unwrap_or("unassigned")
                 .to_string();
+            let stage_addr = body_json
+                .get("stage_addr")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
             let registered_at = st
                 .workers
                 .get(&worker_id)
@@ -1246,6 +2026,7 @@ fn handle(state: &Arc<Mutex<State>>, mut stream: TcpStream) {
                     runtime_status,
                     registered_at,
                     last_seen: t,
+                    stage_addr,
                 },
             );
             st.save_workers();
@@ -1280,6 +2061,13 @@ fn handle(state: &Arc<Mutex<State>>, mut stream: TcpStream) {
                 if let Some(rs) = body_json.get("runtime_status").and_then(|v| v.as_str()) {
                     w.runtime_status = rs.to_string();
                 }
+                // stage_addr is authoritative per heartbeat: an
+                // agent that stops advertising it (or sends null)
+                // has no live native stage.
+                w.stage_addr = body_json
+                    .get("stage_addr")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
                 w.peer_ip = peer_ip;
                 w.last_seen = t;
             }
@@ -1347,6 +2135,28 @@ fn handle(state: &Arc<Mutex<State>>, mut stream: TcpStream) {
                 })
                 .to_string(),
             );
+        }
+        ("GET", p) if p.starts_with("/assignment") => {
+            // The agent polls this as a supplement to the assignment
+            // carried in register/heartbeat responses. (The route was
+            // missing until 0.4.0 — the poll silently 404'd and the
+            // heartbeat copy did all the work.)
+            let worker_id = p
+                .split('?')
+                .nth(1)
+                .unwrap_or("")
+                .split('&')
+                .find_map(|kv| kv.strip_prefix("worker_id="))
+                .unwrap_or("")
+                .to_string();
+            match assignment_for(&st, &worker_id) {
+                Some(a) => respond(
+                    &mut stream,
+                    200,
+                    &serde_json::json!({"assignment": a}).to_string(),
+                ),
+                None => respond(&mut stream, 404, "{\"error\":\"not found\"}"),
+            }
         }
         ("GET", "/plan") => {
             replan(&mut st, t);
@@ -1503,6 +2313,13 @@ fn main() {
         });
     }
 
+    // Stage driver (the serving pipeline endpoint the gateway
+    // proxies to via PLY_DRIVER_URL) on its own loopback listener.
+    {
+        let state = Arc::clone(&state);
+        std::thread::spawn(move || driver_main(state));
+    }
+
     let listener = TcpListener::bind(("0.0.0.0", port)).expect("bind registry port");
     // NB: read cfg into locals first — four lock() calls inside one
     // println! would self-deadlock (format-arg guards live to the end
@@ -1547,6 +2364,8 @@ mod tests {
             min_worker_gb: min_w,
             min_tok_s: min_t,
             kv_gb_per_1k_ctx: 0.1,
+            native: false,
+            tokenizer_url: None,
         }
     }
 
@@ -1559,6 +2378,7 @@ mod tests {
             runtime_status: "unassigned".into(),
             registered_at: last_seen,
             last_seen,
+            stage_addr: None,
         }
     }
 
@@ -2162,5 +2982,289 @@ mod tests {
             "message names the cause: {}",
             resp3
         );
+    }
+
+    // ---------- native runtime flagging ----------
+
+    #[test]
+    fn assignment_runtime_native_only_for_native_tier_and_capable_agent() {
+        let dir = tmp_dir("flagging");
+        let mut native_tier = tier("qwen-0.5b", 0.47, 24, 896, 0.3, 0.0);
+        native_tier.native = true;
+        native_tier.tokenizer_url = Some("http://example.invalid/tokenizer.json".into());
+        let mut st = State {
+            workers: HashMap::new(),
+            plan: Plan {
+                tier_id: Some("qwen-0.5b".into()),
+                model: Some("m".into()),
+                source_url: Some("u".into()),
+                predicted_tok_s: 1.0,
+                stages: vec![Stage {
+                    worker_id: "w".into(),
+                    layer_start: 0,
+                    layer_end: 24,
+                    slice_gb: 0.47,
+                    is_first: true,
+                    is_last: true,
+                }],
+                created_at: 1,
+                reason: String::new(),
+            },
+            plan_changed_at: 0,
+            upgrade_candidate: None,
+            loss_since: None,
+            pending: None,
+            tiers: vec![native_tier.clone()],
+            cfg: test_cfg(),
+            keys: KeyStore::load(&dir),
+            dir: dir.clone(),
+        };
+        let mut w = worker("w", 2.0, 20.0, 0);
+        // Agent 0.4.0 on a native tier: native assignment.
+        w.probe = serde_json::json!({"offer_gb": 2.0, "benchmark_gflops": 20.0, "agent_version": "0.4.0"});
+        st.workers.insert("w".into(), w.clone());
+        let a = assignment_for(&st, "w").expect("assignment");
+        assert_eq!(a.runtime.as_deref(), Some("native"));
+        // Agent 0.3.0 (pre-native) on the same tier: rpc assignment.
+        w.probe = serde_json::json!({"offer_gb": 2.0, "benchmark_gflops": 20.0, "agent_version": "0.3.0"});
+        st.workers.insert("w".into(), w.clone());
+        let a = assignment_for(&st, "w").expect("assignment");
+        assert_eq!(a.runtime, None);
+        // Agent 0.4.0 but the tier is not native-capable: rpc.
+        let mut rpc_tier = native_tier.clone();
+        rpc_tier.native = false;
+        st.tiers = vec![rpc_tier];
+        w.probe = serde_json::json!({"offer_gb": 2.0, "benchmark_gflops": 20.0, "agent_version": "0.4.0"});
+        st.workers.insert("w".into(), w);
+        let a = assignment_for(&st, "w").expect("assignment");
+        assert_eq!(a.runtime, None);
+        // Version parsing edges.
+        assert!(agent_native_capable(&serde_json::json!({"agent_version": "0.4.0"})));
+        assert!(agent_native_capable(&serde_json::json!({"agent_version": "1.0.0"})));
+        assert!(agent_native_capable(&serde_json::json!({"agent_version": "0.10.2"})));
+        assert!(!agent_native_capable(&serde_json::json!({"agent_version": "0.3.9"})));
+        assert!(!agent_native_capable(&serde_json::json!({})));
+    }
+
+    #[test]
+    fn serving_ctx_requires_advertised_stage_addrs() {
+        let dir = tmp_dir("srvctx");
+        let mut st = State {
+            workers: HashMap::new(),
+            plan: Plan {
+                tier_id: Some("qwen-0.5b".into()),
+                model: Some("m".into()),
+                source_url: Some("u".into()),
+                predicted_tok_s: 1.0,
+                stages: vec![Stage {
+                    worker_id: "w".into(),
+                    layer_start: 0,
+                    layer_end: 24,
+                    slice_gb: 0.47,
+                    is_first: true,
+                    is_last: true,
+                }],
+                created_at: 1,
+                reason: String::new(),
+            },
+            plan_changed_at: 0,
+            upgrade_candidate: None,
+            loss_since: None,
+            pending: None,
+            tiers: vec![tier("qwen-0.5b", 0.47, 24, 896, 0.3, 0.0)],
+            cfg: test_cfg(),
+            keys: KeyStore::load(&dir),
+            dir,
+        };
+        // Worker without an advertised stage address: driver cannot
+        // serve, and the error names the worker.
+        st.workers.insert("w".into(), worker("w", 2.0, 20.0, 0));
+        let err = serving_ctx(&st).unwrap_err();
+        assert!(err.contains("has not advertised"), "got: {}", err);
+        // With the address advertised, the context resolves.
+        let mut w = worker("w", 2.0, 20.0, 0);
+        w.stage_addr = Some("127.0.0.1:50053".into());
+        st.workers.insert("w".into(), w);
+        let ctx = serving_ctx(&st).unwrap();
+        assert_eq!(ctx.stage_addrs, vec!["127.0.0.1:50053".to_string()]);
+        assert_eq!(ctx.tier.id, "qwen-0.5b");
+    }
+
+    // ---------- driver shaping ----------
+
+    #[test]
+    fn assignment_route_serves_the_assignment() {
+        let state = test_state(tmp_dir("route"), test_cfg());
+        {
+            let mut st = state.lock().unwrap();
+            st.tiers[0].native = true;
+            st.workers.insert(
+                "w".into(),
+                Worker {
+                    worker_id: "w".into(),
+                    name: "w".into(),
+                    peer_ip: "127.0.0.1".into(),
+                    probe: serde_json::json!({"agent_version": "0.4.0"}),
+                    runtime_status: "idle".into(),
+                    registered_at: 1,
+                    last_seen: 1_700_000_000,
+                    stage_addr: None,
+                },
+            );
+            st.plan = Plan {
+                tier_id: Some("qwen-0.5b".into()),
+                model: Some("m".into()),
+                source_url: Some("u".into()),
+                predicted_tok_s: 1.0,
+                stages: vec![Stage {
+                    worker_id: "w".into(),
+                    layer_start: 0,
+                    layer_end: 24,
+                    slice_gb: 0.47,
+                    is_first: true,
+                    is_last: true,
+                }],
+                created_at: 1,
+                reason: "test".into(),
+            };
+        }
+        let addr = serve(state);
+        let resp = http(
+            &addr,
+            "GET /assignment?worker_id=w HTTP/1.1\r\nHost: test\r\n\r\n",
+        );
+        assert_eq!(http_status(&resp), 200, "{}", resp);
+        let body = http_body(&resp);
+        assert_eq!(body["assignment"]["runtime"], "native");
+        assert_eq!(body["assignment"]["tier_id"], "qwen-0.5b");
+        let resp = http(
+            &addr,
+            "GET /assignment?worker_id=ghost HTTP/1.1\r\nHost: test\r\n\r\n",
+        );
+        assert_eq!(http_status(&resp), 404);
+    }
+
+    #[test]
+    fn chatml_wraps_with_default_system_and_generation_prompt() {
+        let msgs = vec![serde_json::json!({"role": "user", "content": "Hello"})];
+        let p = chatml_prompt(&msgs).unwrap();
+        assert_eq!(
+            p,
+            "<|im_start|>system\nYou are Qwen, created by Alibaba Cloud. You are a helpful assistant.<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n"
+        );
+    }
+
+    #[test]
+    fn chatml_respects_given_system_and_multiturn() {
+        let msgs = vec![
+            serde_json::json!({"role": "system", "content": "Be terse."}),
+            serde_json::json!({"role": "user", "content": "Hi"}),
+            serde_json::json!({"role": "assistant", "content": "Yo."}),
+            serde_json::json!({"role": "user", "content": [{"type": "text", "text": "Again"}]}),
+        ];
+        let p = chatml_prompt(&msgs).unwrap();
+        assert!(p.starts_with("<|im_start|>system\nBe terse.<|im_end|>\n"));
+        assert!(!p.contains("Alibaba"));
+        assert!(p.contains("<|im_start|>assistant\nYo.<|im_end|>\n"));
+        assert!(p.contains("<|im_start|>user\nAgain<|im_end|>\n"));
+        assert!(p.ends_with("<|im_start|>assistant\n"));
+        assert!(chatml_prompt(&[]).is_err());
+    }
+
+    /// A fake stage server: /reset -> {}, /embed -> zero hidden rows
+    /// (one per requested token), /forward -> echo, /sample -> the
+    /// next scripted token (EOS when the script runs out).
+    fn fake_stage(script: Vec<u32>, hidden: usize) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let script = Arc::new(Mutex::new(std::collections::VecDeque::from(script)));
+        std::thread::spawn(move || {
+            for _ in 0..128 {
+                let (mut s, _) = match listener.accept() {
+                    Ok(v) => v,
+                    Err(_) => return,
+                };
+                let script = Arc::clone(&script);
+                std::thread::spawn(move || {
+                    let req = match read_request(&mut s) {
+                        Some(r) => r,
+                        None => return,
+                    };
+                    let path = req.path.split('?').next().unwrap_or("").to_string();
+                    let (ct, body): (&str, Vec<u8>) = match path.as_str() {
+                        "/reset" => ("application/json", b"{}".to_vec()),
+                        "/embed" => {
+                            let v: serde_json::Value =
+                                serde_json::from_str(&req.body).unwrap_or_default();
+                            let n = v["token_ids"].as_array().map(|a| a.len()).unwrap_or(0);
+                            (
+                                "application/octet-stream",
+                                vec![0u8; n * hidden * 4],
+                            )
+                        }
+                        "/forward" => ("application/octet-stream", req.body.into_bytes()),
+                        "/sample" => {
+                            let tok = script
+                                .lock()
+                                .unwrap()
+                                .pop_front()
+                                .unwrap_or(151645);
+                            (
+                                "application/json",
+                                serde_json::json!({"token": tok, "top5": [[tok, 1.0]]})
+                                    .to_string()
+                                    .into_bytes(),
+                            )
+                        }
+                        _ => ("application/json", b"{\"error\":\"no route\"}".to_vec()),
+                    };
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        ct,
+                        body.len()
+                    );
+                    let _ = s.write_all(head.as_bytes());
+                    let _ = s.write_all(&body);
+                });
+            }
+        });
+        addr
+    }
+
+    #[test]
+    fn pipeline_stops_at_eos_and_respects_max_tokens() {
+        // Script: two real tokens then EOS. Pipeline must stop at
+        // EOS, exclude it, and report Finish::Stop.
+        let s0 = fake_stage(vec![], 4);
+        let s1 = fake_stage(vec![10, 11, 151645], 4);
+        let stages = vec![s0, s1];
+        let mut seen: Vec<u32> = Vec::new();
+        let (generated, finish) = pipeline_tokens(
+            &stages,
+            "test-seq",
+            &[1, 2, 3],
+            10,
+            &[151645, 151643],
+            |t| seen.push(t),
+        )
+        .unwrap();
+        assert_eq!(generated, vec![10, 11]);
+        assert_eq!(seen, vec![10, 11]);
+        assert_eq!(finish, Finish::Stop);
+        // No EOS in the script: max_tokens caps generation.
+        let s0 = fake_stage(vec![], 4);
+        let s1 = fake_stage(vec![7, 7, 7, 7, 7, 7, 7, 7], 4);
+        let stages = vec![s0, s1];
+        let (generated, finish) =
+            pipeline_tokens(&stages, "test-seq-2", &[1], 3, &[151645], |_| {}).unwrap();
+        assert_eq!(generated, vec![7, 7, 7]);
+        assert_eq!(finish, Finish::Length);
+    }
+
+    #[test]
+    fn pipeline_errors_when_stage_unreachable() {
+        let stages = vec!["127.0.0.1:1".to_string()];
+        let err = pipeline_tokens(&stages, "s", &[1], 1, &[151645], |_| {}).unwrap_err();
+        assert!(err.contains("connect"), "got: {}", err);
     }
 }

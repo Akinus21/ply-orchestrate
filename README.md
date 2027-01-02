@@ -50,7 +50,12 @@ Config is env only: `PLY_PORT` (7950), `PLY_STATE_DIR`
 `events.log`, `keys.json`), `PLY_TIERS` (alternate manifest),
 `PLY_TOKEN` (optional shared token for the registry/control plane
 only — it does not authenticate the `/v1` API), `PLY_DRIVER_URL`
-(the OpenAI gateway's serving pipeline endpoint, below).
+(the OpenAI gateway's serving pipeline endpoint, below) and
+`PLY_DRIVER_ADDR` (where the built-in stage driver listens,
+default `127.0.0.1:7951`), `PLY_TLS_PLATFORM_ROOTS` (verify the
+tokenizer download against the system root store instead of
+WebPKI roots — for networks whose TLS is intercepted by a proxy
+CA the machine itself trusts).
 
 API: `GET /health`, `POST /register`, `POST /heartbeat`,
 `POST /deregister`, `GET /workers`, `GET /capacity`, `GET /plan`,
@@ -99,21 +104,38 @@ the access control for the API.
 
 **Serving shape.** The gateway itself holds no weights and no
 model file: it authenticates the key, answers `/v1/models` from
-the plan, and proxies completion bytes. `PLY_DRIVER_URL` is the
-gateway's integration point for the serving pipeline — the native
-per-stage runtime in which the first stage embeds, each stage runs
-only its own layers, and the last stage samples (see
+the plan, and proxies completion bytes. Since 0.4.0 the serving
+pipeline endpoint is built in: the **stage driver** runs in this
+same process on `PLY_DRIVER_ADDR` (default `127.0.0.1:7951`), so
+the standard deployment sets `PLY_DRIVER_URL=http://127.0.0.1:7951`
+and the gateway proxies to it. The driver executes each request
+by driving the plan's stages — stage 0 embeds, each stage runs
+only its own layers over HTTP, the last stage samples — and
+streams the result back in the OpenAI protocol, SSE chunk by
+chunk when the client asks for streaming. It holds **no weights
+and no model file**: the only model-adjacent artifact it keeps is
+the tier's `tokenizer.json`, which is **vocabulary data** (token
+strings and merge rules), downloaded once from the tier's
+`tokenizer_url` in the manifest and cached under
+`<state dir>/tokenizers/`. Tokenization is not the model; the
+model itself exists only as per-stage slices on the workers (see
 [docs/design-product.md](docs/design-product.md), "Revised serving
-design"). No machine ever holds the whole model file; the endpoint
-will be re-aimed at the gateway's own stage-driver as the native
-runtime lands. Until then, completions answer `503` unless an
-endpoint is configured.
+design"). No machine ever holds the whole model file.
+
+Assignments carry `runtime: "native"` when the tier is marked
+`"native": true` in the manifest (qwen-0.5b today — the native
+runtime implements the qwen2 architecture) **and** the worker's
+agent reports version >= 0.4.0; native agents range-fetch only
+their own slice and serve their stage in-process. Everyone else
+keeps the ggml-rpc path. Generation in the native runtime is
+greedy (the stages sample argmax); sampling parameters are
+accepted for compatibility but do not change the output yet.
 
 Current limits: registry transport is HTTP/1.1 JSON (the gRPC design in
 docs/design-m1.md is a later step; the JSON shapes are the contract);
-the worker runtime underneath is llama.cpp RPC pinned at b13876,
-tailnet/LAN only (RPC has no auth); release assets are Linux x86_64 +
-aarch64.
+the native per-stage runtime covers the qwen2 architecture (other
+tiers still ride llama.cpp RPC pinned at b13876, tailnet/LAN only —
+RPC has no auth); release assets are Linux x86_64 + aarch64.
 
 ## Prior art to study before designing
 
