@@ -244,3 +244,30 @@ concept; replicas are a policy option, not the default.
 - C: Stability window for upgrades (suggested: 5 min) and drain timeout.
 - D: Is `ply-auto` (server swaps model under a stable name) the right
   client contract, or should clients see the tier name change?
+
+## Good-neighbor governor (binding principle, Gabriel, Jan 2, 2027)
+
+Ply is crowdsourced onto other people's machines — hundreds or
+thousands of volunteers. The agent is a guest on their hardware and
+must never dominate it. This is a product principle, not a tuning
+knob:
+
+- The capacity offer is HEADROOM ONLY: what the GPU has free (VRAM and
+  compute) after what the owner is already using, minus a standing
+  reserve for the owner (max(2 GB, 25% of total VRAM)). Never the
+  card's total. A card in active owner use (utilisation >= 50% at
+  probe time) is offered as zero: Ply does not pile onto a busy GPU.
+- At runtime the agent YIELDS: if the owner's own load rises — a game
+  launches, design work starts, another compute process appears, the
+  card runs hot — the agent pauses its stage rather than competing,
+  and resumes only when headroom has clearly returned (hysteresis, no
+  flapping). The registry therefore sees offer = available, not
+  theoretical, and a worker's state can be `yielding`.
+- This subsumes the Bloom thermal constraint (Jan 2, 2027): sustained
+  maximum load is out on principle everywhere, not just on one old
+  gaming PC. Temperature is a yield trigger on every machine.
+
+Implementation lands in ply-agent 0.3.0 (offer math + utilisation /
+temperature / external-process sampling in the heartbeat probe, and a
+SIGSTOP/SIGCONT pause-resume governor around the supervised
+ggml-rpc-server). CPU-only machines are unaffected.
