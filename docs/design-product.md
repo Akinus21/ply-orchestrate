@@ -499,19 +499,46 @@ Ply host). Server-rendered pages, no SPA requirement. Passwords
 stored argon2id-hashed; sessions are server-side tokens, hashed
 at rest, revocable.
 
+The onboarding flow, in the order Gabriel stated it (Jan 2,
+2027) — account, API key, and worker install are ONE flow on
+the website, not three separate features:
+
+1. A user registers for an account on the Ply website.
+2. The account is GRANTED, and an API key is created for them
+   as part of that grant. Key issuance is tied to the account
+   and automatic on grant — an ordinary user never touches the
+   CLI. (The `ply-orchestrate keys` CLI from the endpoint design
+   remains the admin/bootstrap path; the account flow is how
+   public users get theirs.) The granted key is the account's
+   first key, shown on the account page under the API-key rules
+   already designed (hashed at rest, per-key usage, revocable);
+   further keys are managed from the account page.
+3. The user downloads the Ply worker (ply-agent) from the
+   site. The worker a user downloads and runs belongs to their
+   account by construction — the download is where the account
+   binding travels — and their contributed machines show under
+   that account.
+
+"Granted" is a distinct step in his flow: registration alone
+does not mint the key or enable the download. Who or what
+grants (Gabriel manually, or automatic criteria) is still open
+(see question 4 below); that a grant step exists is settled by
+the flow as stated.
+
 Open design questions — recorded, NOT silently decided (Gabriel
 was mid-thought when he stated the requirement; his answers or
 the build-time proposal below govern):
-1. Account <-> agent linking. Options: (a) per-account
-   enrollment token shown on the account page, entered into the
-   agent at install (PLY_ENROLL_TOKEN), server binds the worker
-   to the account at registration; (b) device-code flow — the
-   agent displays a short code, the user approves it on their
-   account page; (c) full interactive sign-in in the agent.
-   PROPOSAL (unconfirmed): (a) for v1 — it fits the headless,
-   install-and-it-joins product shape — with (b) as the later
-   polish. Until linking exists, workers on Gabriel's own
-   machines are the closed pool they are today.
+1. Account <-> agent linking. The flow above settles the
+   shape: the binding travels WITH the download from the
+   account, so the installed worker belongs to the account from
+   its first registration. Remaining implementation choice
+   (open): the personalized download itself (the served package
+   carries the account's enrollment credential) vs a stock
+   package plus a per-account install command/token shown on
+   the download page (PLY_ENROLL_TOKEN). A device-code approval
+   flow remains possible later polish. Until linking exists,
+   workers on Gabriel's own machines are the closed pool they
+   are today.
 2. Account page contents. PROPOSAL (unconfirmed): their
    machines (name, offer, live status, current assignment),
    contribution status (serving / idle / yielding), and their
@@ -521,10 +548,12 @@ the build-time proposal below govern):
    `keys` CLI as the bootstrap/admin path.
 3. Email verification and password reset: needs a mail-sending
    story the deployment does not have yet. Open.
-4. Approval policy for a public pool: open registration with
-   workers live immediately, vs registration plus owner
-   approval before a worker may serve. Open — the registry can
-   hold workers in `probing` either way.
+4. The grant step: the flow includes one (step 2 above), but
+   who or what grants is open — Gabriel approving each account
+   manually, or automatic grant on some criteria (verified
+   email, etc.). Relatedly, whether a granted account's workers
+   may serve immediately or sit in `probing` until separately
+   approved is open; the registry supports either.
 
 Sequencing: after the OpenAI gateway and the native-runtime
 acceptance. The account system does not change the agent's
