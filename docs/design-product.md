@@ -394,38 +394,76 @@ Placement:
   per-connection, so a streaming proxy does not block heartbeats):
   it answers /v1/models from the plan and reverse-proxies
   completions, streaming, to a SERVING DRIVER.
-- The driver is a separate component in the RPC era: a
-  llama-server process configured from the live plan (--rpc = the
-  assigned stages' endpoints, -ngl = the tier's layers, the tier's
-  GGUF), supervised alongside the container deployment. On a plan
-  change it is restarted against the new plan; tier changes are
-  already deliberate and rare, so driver restarts inherit that
-  cadence. Orchestrate itself still holds no weights and does no
-  inference — it proxies bytes.
+- Behind the gateway there is no driver holding a model: the
+  gateway hands the request to the first-stage worker and drives
+  the per-stage pipeline (see "Revised serving design" below).
+  Orchestrate holds no weights and no model file — it
+  authenticates, routes, and proxies bytes.
 
-OPEN DECISION, awaiting Gabriel's word (not accepted): in the
-RPC era the DRIVER host would hold the tier's GGUF file
-(llama-server reads the model to slice tensors to the RPC
-workers; the workers do the compute and hold their layer
-sections). That is a storage deviation from Gabriel's binding
-Jan 1 invariant — no machine holds the whole model — and it is
-recorded here as an open decision, not an acceptance. It was put
-to Gabriel in the main chat on Jan 2, 2027. If he accepts it as a
-temporary era-bound exception, the RPC-era driver proceeds as
-designed above and the deviation retires with the native Candle
-runtime (where the gateway hands the request to the first-stage
-worker and no machine holds the whole model in any form). If he
-declines it, the RPC-era driver design needs another shape and
-the endpoint waits for, or is redesigned around, that answer.
-The gateway code itself (models-from-plan, key check, streaming
-proxy) is unaffected by the decision; only the driver's shape
-depends on it.
+RULING (Gabriel, Jan 2, 2027): NO. The driver cannot hold the
+whole model file. No machine can hold the whole model file. Not
+at any point. His words in substance: "The whole purpose of this
+is that I should be able to serve a gigantic model that no one
+machine can hold because I have all these different workers."
+The invariant is absolute, with no RPC-era exception, and the
+llama-server-as-driver shape is REJECTED: a driver host reading
+the full GGUF to slice tensors out to RPC workers does not
+satisfy the design, however the compute is distributed.
+
+### Revised serving design (per-stage slices, native runtime)
+
+The serving shape that complies, and the only one:
+
+- The model exists, on disk and in memory, only as per-stage
+  sections distributed across the pool. Each agent holds exactly
+  its assigned slice file — nothing else (the one-slice rule,
+  now applied to serving itself, not just storage policy).
+- Slice acquisition never assembles a whole file anywhere: tier
+  manifests publish per-stage slices, and the acquisition path of
+  record is per-stage HTTP range reads against the source file —
+  each agent fetches only the byte ranges of its own tensors and
+  assembles its slice locally. (For the current test tiers the
+  slices are produced once at publish time, outside the pool; no
+  pool machine ever sees a whole file.)
+- Execution is the native per-stage runtime (the M1 design,
+  promoted from "later" to THE serving path): the first stage
+  embeds, each stage runs only its layers' forward pass and hands
+  hidden states to the next stage, the last stage applies the
+  final norm + LM head and samples. Activations pass stage to
+  stage; weights never move after placement.
+- The orchestrator/gateway holds no weights and no model file:
+  it authenticates the API key, hands the request to the first
+  stage, drives the per-token pipeline across the stages, gets
+  the answer back, and serves it to the requester through the
+  OpenAI protocol — the flow Gabriel confirmed. Activations in
+  transit through the gateway are not weights and are not stored.
+- There is no driver component. llama.cpp RPC remains what it
+  always was in this project: a spike that proved ggml's per-op
+  RPC overhead made it wrong as the transport (Dec 31, 2026). It
+  is not the serving engine, and a llama-cli/llama-server run
+  that requires one machine to hold the whole GGUF is not a
+  valid acceptance proof of this product.
+
+### Acceptance test reshaped (Jan 2, 2027)
+
+The two-worker Bloom/Ally acceptance is reshaped to comply: each
+machine holds only its slice file of the tier on disk (sizes
+verifiable, each strictly less than the whole model), a query
+through the gateway returns a completion, and stage logs show
+the activation handoff. The whole-file GGUF previously downloaded
+to Bloom for the driver plan is removed from the serving path.
+If a compliant shape hits a hard technical wall, that wall is
+surfaced to Gabriel with specifics — a whole-file holder is never
+quietly reintroduced.
 
 Acceptance extension: an off-the-shelf OpenAI client pointed at
 the endpoint (base_url + an issued API key) receives a completion
 served by the split, and /v1/models names the tier the pool is
 serving at that moment.
 
-Sequencing: gateway code lands as ply-orchestrate 0.3.0 after the
-two-worker acceptance test (it does not destabilise that work);
-the Bloom driver container follows, then the client acceptance.
+Sequencing: gateway code lands as ply-orchestrate 0.3.0 (the
+proxy integration point is re-aimed at the gateway's own
+stage-driver as the native runtime lands); the native per-stage
+runtime in ply-agent is the serving build that follows, then the
+reshaped two-worker acceptance, then the OpenAI client
+acceptance.
