@@ -467,3 +467,65 @@ stage-driver as the native runtime lands); the native per-stage
 runtime in ply-agent is the serving build that follows, then the
 reshaped two-worker acceptance, then the OpenAI client
 acceptance.
+
+## Contributor website and accounts (first-class requirement, Gabriel, Jan 2, 2027)
+
+Ply needs a website Gabriel can serve where a prospective
+contributor registers for an account — his words: "there needs
+to be a website that I can serve where me as a user, I go in, I
+register for an account." This is the front door of the
+crowdsourced pool.
+
+What it establishes:
+- A served web front end for Ply at ply.akinus21.com alongside
+  the API: sign up, sign in, and an account page. The website is
+  public by design (anyone may register), so it is NOT behind
+  the registry's token gate at Caddy; it carries its own session
+  auth. Path split on the one host: web pages public, /v1/* under
+  API-key check, registry paths under the worker token gate.
+- The account is the contributor identity for the pool. Worker
+  registrations attach to a person's account instead of being
+  anonymous joins — that ownership is what makes a public pool
+  governable: the good-neighbor governor, per-machine offers,
+  and yielding all live under an owner, and abuse has an account
+  to act on. This is the enrollment-approval hook the registry
+  design anticipated (a worker can sit in `probing` until it is
+  claimed by / approved under an account).
+
+Placement: served by the Ply server side (ply-orchestrate, or a
+small web component in the same deployment — implementation
+choice at build time, the requirement is one served site on the
+Ply host). Server-rendered pages, no SPA requirement. Passwords
+stored argon2id-hashed; sessions are server-side tokens, hashed
+at rest, revocable.
+
+Open design questions — recorded, NOT silently decided (Gabriel
+was mid-thought when he stated the requirement; his answers or
+the build-time proposal below govern):
+1. Account <-> agent linking. Options: (a) per-account
+   enrollment token shown on the account page, entered into the
+   agent at install (PLY_ENROLL_TOKEN), server binds the worker
+   to the account at registration; (b) device-code flow — the
+   agent displays a short code, the user approves it on their
+   account page; (c) full interactive sign-in in the agent.
+   PROPOSAL (unconfirmed): (a) for v1 — it fits the headless,
+   install-and-it-joins product shape — with (b) as the later
+   polish. Until linking exists, workers on Gabriel's own
+   machines are the closed pool they are today.
+2. Account page contents. PROPOSAL (unconfirmed): their
+   machines (name, offer, live status, current assignment),
+   contribution status (serving / idle / yielding), and their
+   API keys (create, revoke, per-key usage) — a contributor may
+   also be a consumer, and one account holding both roles is
+   the natural model: API keys belong to accounts, with the
+   `keys` CLI as the bootstrap/admin path.
+3. Email verification and password reset: needs a mail-sending
+   story the deployment does not have yet. Open.
+4. Approval policy for a public pool: open registration with
+   workers live immediately, vs registration plus owner
+   approval before a worker may serve. Open — the registry can
+   hold workers in `probing` either way.
+
+Sequencing: after the OpenAI gateway and the native-runtime
+acceptance. The account system does not change the agent's
+serving work; it changes who a registration belongs to.
