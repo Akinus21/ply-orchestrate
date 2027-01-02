@@ -143,3 +143,70 @@ unholdable tier is correct behaviour, recorded as-is.
 - Everything past v0.1 by design: gRPC transport, native Candle
   runtime, NAT/public volunteer pool, KV-cache migration, drain of
   in-flight requests on a plan switch.
+
+## Jan 2, 2027 — TAP_DEPLOY_KEY set; CI tap update PROVEN (no hand edits)
+
+Gabriel directed that releases update the Homebrew tap automatically,
+with the tap updated by CI alone this time. Setup followed the Flux
+pattern exactly (per-repo ed25519 keypair; public half as a write
+deploy key on Akinus21/homebrew-tap; private half only as the
+TAP_DEPLOY_KEY Actions secret on the source repo).
+
+### Inventory before setup
+- homebrew-tap deploy keys: flux-ci (172214702), apprentice-ci
+  (172218431), slag-ci (172221893), patina-ci (172236605),
+  niello-settings (172441042). No Ply keys existed — nothing to delete.
+- Actions secrets on ply-agent and ply-orchestrate: none.
+
+### Setup (status codes only; no key material recorded)
+- ply-orchestrate-ci deploy key on homebrew-tap: id **175279728**,
+  created 201.
+- ply-agent-ci deploy key on homebrew-tap: id **175279739**,
+  created 201.
+- TAP_DEPLOY_KEY secret set on ply-orchestrate: 201. Verified present
+  in the repo's Actions secrets list afterwards.
+- TAP_DEPLOY_KEY secret set on ply-agent: 201. Verified present
+  afterwards.
+- Local private/public key files in /tmp were deleted after both
+  proof runs passed; GitHub holds the only copies.
+
+### Proof — ply-agent FIRST
+- Re-ran latest successful build run **53174030154** (attempt 2) via
+  the API: completed **success**. Steps "Checkout homebrew-tap" and
+  "Update homebrew tap" both **success** (previously warn+skip).
+  https://github.com/Akinus21/ply-agent/actions/runs/53174030154
+- New release: **v0.1.1**.
+- Tap commit **07d293d11de7860094893c04809ae4ad58f7f8e8** on
+  homebrew-tap master, author Ply Bot, message "Update ply-agent to
+  v0.1.1" — the CI's commit, not a human/local one.
+- Formula/ply-agent.rb on tap master: version 0.1.1, x86_64 sha256
+  `1dadf44e44bb23c0fe5ad59f8e0dd3b27362fee60aeec7077a1965839f3411b5`
+  — matches a freshly downloaded
+  ply-agent-linux-x86_64.tar.gz (v0.1.1) sha256sum exactly.
+
+### Proof — ply-orchestrate
+- First re-run of run 53174025951 (attempt 2) **failed** at "Tag and
+  create GitHub release": the bump-commit push was rejected
+  non-fast-forward, because that rerun was based on the original
+  Jan 1 head (709ca34) while main had since advanced (167a908, the
+  v0.1 build-report commit). Not a tap/key problem; tap steps were
+  skipped as a consequence.
+- Fallback per plan: pushed a trivial commit to main from the current
+  HEAD (9001736, "Note TAP_DEPLOY_KEY tap automation enabled",
+  adds CHANGELOG.md), triggering a fresh run from current main.
+- Fresh run **53308586575**: completed **success**. Steps "Checkout
+  homebrew-tap" and "Update homebrew tap" both **success**.
+  https://github.com/Akinus21/ply-orchestrate/actions/runs/53308586575
+- New release: **v0.1.1**.
+- Tap commit **64ee38adc915ac3f88438b3d5d97d2d823f37051** on
+  homebrew-tap master, author Ply Bot, message "Update
+  ply-orchestrate to v0.1.1".
+- Formula/ply-orchestrate.rb on tap master: version 0.1.1, x86_64
+  sha256 `b9b1be792e3cc8bf3711102e1cf977a8b491f636ec89a35d4364487997cadabf`
+  — matches a freshly downloaded
+  ply-orchestrate-linux-x86_64.tar.gz (v0.1.1) sha256sum exactly.
+
+### Conclusion
+- The "TAP_DEPLOY_KEY not set / manual tap update" item is closed:
+  both Ply repos now update akinus21/tap by CI alone on release.
+  No Formula file was edited by hand in this run.
