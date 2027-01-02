@@ -140,6 +140,7 @@ pub struct Assignment {
 
 #[derive(Clone)]
 pub struct Config {
+    pub settle_secs: u64,
     pub lease_secs: u64,
     pub stable_secs: u64,
     pub dwell_secs: u64,
@@ -434,6 +435,24 @@ fn prune(state: &mut State, t: u64) {
     }
 }
 
+/// Initial-placement settle: while the pool has no plan at all, the
+/// first placement waits until the newest live worker registered at
+/// least `settle` seconds ago, so machines that start together are
+/// placed together instead of the first registrant winning a
+/// single-stage plan the anti-churn rule would then freeze.
+/// Returns the seconds remaining, or None when placement may proceed.
+pub fn settle_remaining(t: u64, newest_registered_at: u64, settle: u64) -> Option<u64> {
+    if settle == 0 {
+        return None;
+    }
+    let waited = t.saturating_sub(newest_registered_at);
+    if waited < settle {
+        Some(settle - waited)
+    } else {
+        None
+    }
+}
+
 /// The deliberate tier-change policy (design-build-v01.md): joins and
 /// leaves update the snapshot immediately, but tier changes wait for
 /// the stability window + dwell; a loss first triggers a same-tier
@@ -449,6 +468,28 @@ fn replan(state: &mut State, t: u64) {
         None => {
             state.upgrade_candidate = None;
             state.loss_since = None;
+            // Settle window for the FIRST placement only (see
+            // settle_remaining): a pool assembling right now places
+            // together; an existing plan is never churned by this.
+            let newest_reg = state
+                .workers
+                .values()
+                .map(|w| w.registered_at)
+                .max()
+                .unwrap_or(0);
+            if !state.workers.is_empty() {
+                if let Some(rem) = settle_remaining(t, newest_reg, state.cfg.settle_secs) {
+                    state.pending = Some(serde_json::json!({
+                        "candidate_tier": cand.as_ref().map(|c| c.0.id.clone()),
+                        "since": newest_reg,
+                        "reason": format!(
+                            "initial placement: settling {}s more (pool assembling)",
+                            rem
+                        )
+                    }));
+                    return;
+                }
+            }
             if let Some((tier, stages, predicted)) = cand {
                 let plan = Plan {
                     tier_id: Some(tier.id.clone()),
@@ -938,6 +979,7 @@ fn main() {
     };
     let _ = std::fs::create_dir_all(&dir);
     let cfg = Config {
+        settle_secs: env_u64("PLY_INITIAL_SETTLE_SECS", 45),
         lease_secs: env_u64("PLY_LEASE_SECS", 45),
         stable_secs: env_u64("PLY_UPGRADE_STABLE_SECS", 1800),
         dwell_secs: env_u64("PLY_MIN_TIER_DWELL_SECS", 3600),
@@ -1123,6 +1165,54 @@ mod tests {
     }
 
     #[test]
+    fn settle_window_math() {
+        assert_eq!(settle_remaining(100, 100, 45), Some(45));
+        assert_eq!(settle_remaining(130, 100, 45), Some(15));
+        assert_eq!(settle_remaining(145, 100, 45), None);
+        assert_eq!(settle_remaining(200, 100, 45), None);
+        assert_eq!(settle_remaining(100, 100, 0), None);
+    }
+
+    #[test]
+    fn initial_placement_waits_for_pool_to_assemble() {
+        let dir = std::env::temp_dir().join(format!("ply-orch-settle-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let mut st = State {
+            workers: HashMap::new(),
+            plan: Plan::null("test"),
+            plan_changed_at: 0,
+            upgrade_candidate: None,
+            loss_since: None,
+            pending: None,
+            tiers: vec![tier("qwen-0.5b", 0.47, 24, 896, 0.3, 5.0)],
+            cfg: Config {
+                settle_secs: 45,
+                lease_secs: 4500,
+                stable_secs: 1800,
+                dwell_secs: 3600,
+                grace_secs: 600,
+                token: None,
+            },
+            dir,
+        };
+        // Worker A registers at 100, worker B at 130. At t=140 the
+        // pool is still assembling: no plan yet. At t=180 the settle
+        // window has elapsed since the newest registration, and the
+        // initial placement covers BOTH workers.
+        st.workers.insert("a".into(), worker("a", 2.0, 20.0, 100));
+        st.workers.insert("b".into(), worker("b", 2.0, 20.0, 130));
+        replan(&mut st, 140);
+        assert!(st.plan.tier_id.is_none(), "placed too early: {:?}", st.plan.tier_id);
+        assert!(st.pending.is_some());
+        // Keep both workers live at t=180 (lease 4500 in this config).
+        st.workers.get_mut("a").unwrap().last_seen = 180;
+        st.workers.get_mut("b").unwrap().last_seen = 180;
+        replan(&mut st, 180);
+        assert_eq!(st.plan.tier_id.as_deref(), Some("qwen-0.5b"));
+        assert_eq!(st.plan.stages.len(), 2, "initial placement must split across both workers");
+    }
+
+    #[test]
     fn lease_pruning() {
         let dir = std::env::temp_dir().join(format!("ply-orch-test-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
@@ -1135,6 +1225,7 @@ mod tests {
             pending: None,
             tiers: vec![],
             cfg: Config {
+                settle_secs: 45,
                 lease_secs: 45,
                 stable_secs: 1800,
                 dwell_secs: 3600,

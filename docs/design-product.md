@@ -331,3 +331,17 @@ per-worker minimum — is still required), its manifest floor is
 floor again. Verified live: a worker benchmarking 0.5 GFLOPS
 (predicted 0.56 tok/s, far under the old 5.0 floor) is assigned
 qwen-0.5b immediately, with every higher tier correctly gated.
+
+## Initial placement settles (ply-orchestrate 0.2.1, Jan 2, 2027)
+
+The anti-churn rule (a join never re-splits an existing plan) has
+one sharp edge: the FIRST placement. Without a guard, the first
+worker to register wins a single-stage plan, and every worker that
+joins seconds later is frozen out of it — a pool that starts
+together must place together. So while the pool has no plan at
+all, the initial placement waits out a settle window
+(`PLY_INITIAL_SETTLE_SECS`, default 45) measured from the newest
+live registration, then places across everyone who arrived. The
+window applies only to the first placement: restarts of a pool
+with restored workers place immediately (their registrations are
+already old), and existing plans are never churned by it.
