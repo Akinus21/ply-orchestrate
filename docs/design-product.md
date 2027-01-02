@@ -361,13 +361,24 @@ Surface:
 - `/v1/models` reflects the tier the pool is CURRENTLY serving
   (the plan's tier id), so a client sees the model the pool can
   actually answer for. No plan -> empty list / 503 on completions.
-- Auth inherits the deployment gate: the token check accepts the
-  token as `x-ply-token` or as an OpenAI-style
-  `Authorization: Bearer <token>` (that is how off-the-shelf
-  clients present an api_key), and at ply.akinus21.com the Caddy
-  gate applies to /v1/* exactly as to the registry reads. The
-  endpoint must never become an unauthenticated public inference
-  API.
+- Auth is API KEYS, OpenAI-style (Gabriel's correction, Jan 2,
+  2027: "it should be run by API key, just like OpenAI is").
+  Clients authenticate with a per-consumer key as
+  `Authorization: Bearer <key>` — an off-the-shelf OpenAI client
+  needs only a base URL and a key. Keys are issued per consumer
+  (a person, a tool, a machine), are individually revocable, and
+  usage is attributable per key (request count, last used). Key
+  management lives on the server side: `ply-orchestrate keys
+  create|list|revoke` against the state dir; keys are stored
+  SHA-256 hashed, plaintext shown once at creation, never logged.
+  The API's access control is this key check AT THE ENDPOINT —
+  the Cloudflare Tunnel provides transport and reachability for
+  ply.akinus21.com, not the API's gate, and the Caddy token gate
+  that fronts the registry reads does NOT front /v1/* (it would
+  break key-bearing clients). The registry's PLY_TOKEN remains
+  the worker control-plane credential and does not authenticate
+  the API; an API key does not register workers. Two planes, two
+  credentials, neither substitutes for the other.
 
 Placement:
 - The gateway lives in ply-orchestrate (it already serves threaded
