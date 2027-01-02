@@ -519,11 +519,10 @@ the website, not three separate features:
    IN with their user account to do so. The worker's
    registration is authenticated by the account sign-in, and
    that sign-in is what ties the machine to the account; the
-   machine then shows under that account. (The exact sign-in
-   ceremony for a headless agent — browser-based approval,
-   one-time code from the account page, or credentials entered
-   in the agent — is the remaining implementation choice; that
-   registration is account-authenticated is settled.)
+   machine then shows under that account. (The sign-in
+   ceremony's mechanics are implementation detail — a sign-in
+   flow may mint whatever token the agent then holds — but the
+   model is sign-in with the user account, per his words.)
 5. Only then can the user use the inference (access model
    below).
 
@@ -569,14 +568,16 @@ How the standing check is designed (under his rule):
 Open design questions — recorded, NOT silently decided (Gabriel
 was mid-thought when he stated the requirement; his answers or
 the build-time proposal below govern):
-1. Account <-> agent linking. Settled by step 4 of the flow:
-   worker registration is authenticated by the account sign-in,
-   and that is the tie. Remaining implementation choice (open):
-   the sign-in ceremony for a headless agent — browser-based
-   approval, a one-time code from the account page, or
-   credentials entered in the agent. Until linking exists,
-   workers on Gabriel's own machines are the closed pool they
-   are today.
+1. Account <-> agent linking. SETTLED as a model by step 4 of
+   the flow, in Gabriel's words: "they sign in using their user
+   account." The link is by ACCOUNT SIGN-IN, not by a bare
+   enrollment token as the user-facing model. Mechanics are
+   implementation detail: a sign-in flow may mint whatever
+   token the agent then holds (browser-approved sign-in and a
+   one-time code are both sign-in ceremonies; a raw token
+   pasted at install with no sign-in is NOT the model). Until
+   linking exists, workers on Gabriel's own machines are the
+   closed pool they are today.
 2. Account page contents. PROPOSAL (unconfirmed): their
    machines (name, offer, live status, current assignment),
    contribution status (serving / idle / yielding), and their
