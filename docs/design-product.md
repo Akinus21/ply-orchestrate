@@ -307,3 +307,27 @@ mostly static pool.
 
 Implementation lands in ply-agent 0.3.0 (fixed-cap offer, yield
 sampling + SIGSTOP/SIGCONT governor, static/dynamic probe split).
+
+## The bottom rung is unconditional (Gabriel, Jan 2, 2027)
+
+The smallest tier (qwen-0.5b) is the pool's unconditional fallback.
+It carries no effective speed gate: while at least one worker is
+live and a placement fits, the pool always serves the smallest
+tier. A pool too slow for every floor does not serve nothing — it
+serves the smallest tier slowly. Speed floors keep their job for
+every tier above the bottom: they choose how far up the ladder the
+pool can climb, and they can never gate the bottom rung out of
+existence.
+
+His reasoning, in substance: the smallest tier should be able to
+run no matter what. A live pool that serves nothing is the one
+state that must not exist.
+
+Implemented structurally in ply-orchestrate 0.2.0, not as manifest
+data: the tier with the smallest weights is exempt from
+`min_tok_s` in qualification (placement — aggregate fit and
+per-worker minimum — is still required), its manifest floor is
+0.0, and the exemption survives a manifest edit that raises the
+floor again. Verified live: a worker benchmarking 0.5 GFLOPS
+(predicted 0.56 tok/s, far under the old 5.0 floor) is assigned
+qwen-0.5b immediately, with every higher tier correctly gated.

@@ -313,17 +313,34 @@ fn placeable(tier: &Tier, snap: &Snapshot) -> Option<Vec<Stage>> {
     place(tier, &snap.live)
 }
 
-pub fn qualifies(tier: &Tier, snap: &Snapshot) -> Option<(Vec<Stage>, f64)> {
+/// The smallest tier (by weights) is the unconditional fallback
+/// (Gabriel, Jan 2, 2027): it carries NO speed gate. While at least
+/// one worker is live and a placement fits, the pool always serves
+/// the smallest tier — "nothing runs" must not exist. Speed floors
+/// govern only how far ABOVE the bottom rung the pool can climb.
+pub fn qualifies(tier: &Tier, snap: &Snapshot, floor_exempt: bool) -> Option<(Vec<Stage>, f64)> {
     let stages = placeable(tier, snap)?;
     let predicted = predicted_tok_s(tier, snap.total_score, stages.len());
-    if predicted >= tier.min_tok_s {
+    if floor_exempt || predicted >= tier.min_tok_s {
         Some((stages, predicted))
     } else {
         None
     }
 }
 
+fn bottom_tier_id(tiers: &[Tier]) -> Option<String> {
+    tiers
+        .iter()
+        .min_by(|a, b| {
+            a.weights_gb
+                .partial_cmp(&b.weights_gb)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .map(|t| t.id.clone())
+}
+
 fn candidate(state: &State, snap: &Snapshot) -> Option<(Tier, Vec<Stage>, f64)> {
+    let bottom = bottom_tier_id(&state.tiers);
     let mut tiers = state.tiers.clone();
     tiers.sort_by(|a, b| {
         b.weights_gb
@@ -331,7 +348,8 @@ fn candidate(state: &State, snap: &Snapshot) -> Option<(Tier, Vec<Stage>, f64)> 
             .unwrap_or(std::cmp::Ordering::Equal)
     });
     for tier in tiers {
-        if let Some((stages, predicted)) = qualifies(&tier, snap) {
+        let exempt = bottom.as_deref() == Some(tier.id.as_str());
+        if let Some((stages, predicted)) = qualifies(&tier, snap, exempt) {
             return Some((tier, stages, predicted));
         }
     }
@@ -830,11 +848,12 @@ fn handle(state: &Arc<Mutex<State>>, mut stream: TcpStream) {
         ("GET", "/capacity") => {
             replan(&mut st, t);
             let snap = snapshot(&st.workers);
+            let bottom = bottom_tier_id(&st.tiers);
             let tiers: Vec<serde_json::Value> = st
                 .tiers
                 .iter()
                 .map(|tier| {
-                    let q = qualifies(tier, &snap);
+                    let q = qualifies(tier, &snap, bottom.as_deref() == Some(tier.id.as_str()));
                     serde_json::json!({
                         "tier_id": tier.id,
                         "qualifies": q.is_some(),
@@ -1030,18 +1049,35 @@ mod tests {
         let t = tier("llama-1b", 0.81, 16, 2048, 0.6, 5.0);
         // Too little aggregate: usable 0.71 -> 0.85*0.71 = 0.60 < 0.81
         let small = snap_of(vec![worker("a", 0.71, 11.59, 0)]);
-        assert!(qualifies(&t, &small).is_none());
+        assert!(qualifies(&t, &small, false).is_none());
         // Enough memory, too slow: score 1.0 -> predicted ~0.53 t/s < 5
         let slow = snap_of(vec![worker("a", 5.0, 1.0, 0)]);
-        assert!(qualifies(&t, &slow).is_none());
+        assert!(qualifies(&t, &slow, false).is_none());
         // Enough of both (score 20 -> predicted ~6.5 t/s >= 5).
         // Note: a single VM-class worker (score 11.59) predicts only
         // ~3.8 t/s for this tier and honestly does not qualify alone.
         let ok = snap_of(vec![worker("a", 5.0, 20.0, 0)]);
-        assert!(qualifies(&t, &ok).is_some());
+        assert!(qualifies(&t, &ok, false).is_some());
         // min_worker not met even with huge aggregate of tiny workers.
         let tiny = snap_of(vec![worker("a", 0.4, 50.0, 0), worker("b", 0.4, 50.0, 0)]);
-        assert!(qualifies(&t, &tiny).is_none());
+        assert!(qualifies(&t, &tiny, false).is_none());
+    }
+
+    #[test]
+    fn bottom_tier_has_no_speed_gate() {
+        // Gabriel, Jan 2, 2027: the smallest tier is the unconditional
+        // fallback. A pool far too slow for its manifest floor still
+        // qualifies for the bottom tier when a placement fits...
+        let t = tier("qwen-0.5b", 0.47, 24, 896, 0.3, 5.0);
+        let slow = snap_of(vec![worker("a", 5.0, 0.5, 0)]);
+        assert!(qualifies(&t, &slow, false).is_none());
+        let (stages, predicted) = qualifies(&t, &slow, true).expect("bottom tier must qualify");
+        assert!(predicted < 5.0, "predicted {} should be under the old floor", predicted);
+        assert_eq!(stages.len(), 1);
+        // ...but placement is still required: no worker big enough,
+        // no bottom tier either.
+        let tiny = snap_of(vec![worker("a", 0.2, 50.0, 0)]);
+        assert!(qualifies(&t, &tiny, true).is_none());
     }
 
     #[test]

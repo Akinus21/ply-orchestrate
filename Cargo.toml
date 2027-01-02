@@ -1,6 +1,6 @@
 [package]
 name = "ply-orchestrate"
-version = "0.1.2"
+version = "0.2.0"
 edition = "2021"
 description = "Ply server: registry, capacity planner and assignment messenger for a pool of Ply Agents, each holding one block of LLM layers. Never holds the model itself."
 license = "MIT"
